@@ -17,6 +17,10 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # beta 是独立站点：包体发到自己的 dist 分支，不覆盖原仓库 VoxelMC 的 dist。
+      # 游戏内容与原版完全一致，仅此一处 CI 配置不同。
+      VOXEL_DIST_REPO: TuBo0617/VoxelMCbeta
     steps:
       - uses: actions/checkout@v4
 
