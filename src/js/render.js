@@ -175,6 +175,8 @@ function stackGlint(st) {
 // (it was a second array on unit 9 - black on older Mali phones, ~27% of them: Mali-G51/G52/G57/G72/G76, the
 // self-test's statistics 2026-11-01; one array is all any phone has to get right)
 let TEX_STACK = 1;
+// 当前图集每格像素：随包 16；启用高分辨率资源包后按包的分辨率重建为 32/64/128（ATLAS_TILE 同步）
+let ATLAS_TILE = 16;
 function compile(gl, vs, fs) {
   // a tile by its number (uint): its layer and its place in the layer picked as integers, so the float layer stays
   // below 2048 (see init); v kept a quarter texel inside the tile (still the same texel row) so the nearest texel
@@ -491,8 +493,11 @@ class Renderer {
     const gl = this.gl;
     // ---- texture array
     // the tiles come in rows of ASSETS.cols (tileXY); the texture wants them one after another
+    // （TL：随包图集每格 16 像素；高分辨率资源包走 rebuildAtlas 按自身像素重建）
+    const TL = 16;
     const n = ASSETS.count,
       sc = this.stripCols = ASSETS.cols || 1;
+    this.atlasCount = n;
     // the mods' tiles (mods.js): strips of the same width, each starting on a row of its own (at: its first layer)
     const extra = ASSETS.extra || [],
       rows = Math.ceil(n / sc);
@@ -507,7 +512,7 @@ class Renderer {
     };
     let cv, cx;
     for (let tries = 0;; tries++) {
-      const strip = await loadImage(ASSETS.strip);
+      const strip = this._stripImg = this._stripImg || await loadImage(ASSETS.strip);
       cv = document.createElement('canvas');
       cv.width = strip.width;
       cv.height = Math.max(strip.height, rows * 16);
@@ -565,114 +570,9 @@ class Renderer {
         } catch (err) {}
       });
     }
-    const grid = cx.getImageData(0, 0, cv.width, cv.height).data,
-      data = new Uint8ClampedArray(n * 1024);
-    for (let k = 0; k < n; k++) {
-      const x0 = k % sc * 16,
-        y0 = Math.floor(k / sc) * 16;
-      for (let y = 0; y < 16; y++) data.set(grid.subarray(((y0 + y) * cv.width + x0) * 4, ((y0 + y) * cv.width + x0 + 16) * 4), (k * 16 + y) * 64);
-    }
-    this.stripCanvas = cv;
-    _spriteAlpha = new Uint8Array(n * 256);
-    for (let i = 0; i < n * 256; i++) _spriteAlpha[i] = data[i * 4 + 3];
-    this.tileData = data;
-    // TEX_STACK tiles one after another are already one 16 x 16*TEX_STACK image (a tile is its rows in order), at
-    // every mip level, so a layer is just the next run of tiles; the last layer padded with empty tiles
-    const levels = 5,
-      F = TEX_STACK,
-      layers = Math.ceil(n / F);
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, 16, 16 * F, layers);
-    // one mip level of all tiles -> the array
-    const upload = (level, size, px) => {
-      const want = layers * F * size * size * 4;
-      if (px.length < want) {
-        const p = new Uint8Array(want);
-        p.set(px);
-        px = p;
-      }
-      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, level, 0, 0, 0, size, size * F, layers, gl.RGBA, gl.UNSIGNED_BYTE, px);
-    };
-    let cur = new Uint8Array(data.buffer.slice(0)),
-      size = 16;
-    // pre-multiply-free mip generation that keeps color of transparent texels sane
-    for (let i = 0; i < n * 256; i++) if (cur[i * 4 + 3] === 0) {
-      cur[i * 4] = cur[i * 4 + 1] = cur[i * 4 + 2] = 0;
-    }
-    this.fillTransparent(cur, 16, n);
-    upload(0, 16, cur);
-    // like vanilla: leaves are "cutout_mipped" (alpha is averaged, so distant leaves thin out), while the
-    // other cutout textures (plants, glass, ladders, rails, torches...) are not mipmapped and stay crisp,
-    // so their smaller levels are point-sampled instead of averaged
-    const pointMip = new Uint8Array(n),
-      leafLayers = new Set();
-    for (const b of BLOCKS) if (b && b.key && b.key.endsWith('leaves')) for (const l of Array.isArray(b.tex) ? b.tex : [b.tex]) leafLayers.add(l);
-    for (let k = 0; k < n; k++) {
-      if (leafLayers.has(k)) continue;
-      let cut = true,
-        some = false;
-      for (let i = k * 256; i < (k + 1) * 256; i++) {
-        const al = cur[i * 4 + 3];
-        if (al !== 0 && al !== 255) {
-          cut = false;
-          break;
-        }
-        if (al === 0) some = true;
-      }
-      pointMip[k] = cut && some ? 1 : 0;
-    }
-    for (let l = 1; l < levels; l++) {
-      const ns = size >> 1;
-      const nx = new Uint8Array(ns * ns * n * 4);
-      for (let k = 0; k < n; k++) for (let y = 0; y < ns; y++) for (let x = 0; x < ns; x++) {
-        let r = 0,
-          g = 0,
-          b = 0,
-          a = 0,
-          w = 0;
-        if (pointMip[k]) {
-          const i = ((k * size + y * 2) * size + x * 2) * 4,
-            o = ((k * ns + y) * ns + x) * 4;
-          nx[o] = cur[i];
-          nx[o + 1] = cur[i + 1];
-          nx[o + 2] = cur[i + 2];
-          nx[o + 3] = cur[i + 3];
-          continue;
-        }
-        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
-          const i = ((k * size + y * 2 + dy) * size + x * 2 + dx) * 4;
-          const al = cur[i + 3];
-          a += al;
-          const ww = al + 1;
-          r += cur[i] * ww;
-          g += cur[i + 1] * ww;
-          b += cur[i + 2] * ww;
-          w += ww;
-        }
-        const o = ((k * ns + y) * ns + x) * 4;
-        nx[o] = r / w;
-        nx[o + 1] = g / w;
-        nx[o + 2] = b / w;
-        nx[o + 3] = a / 4;
-      }
-      upload(l, ns, nx);
-      cur = nx;
-      size = ns;
-    }
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, levels - 1);
-    // anisotropic filtering is intentionally off: on D3D (ANGLE) it also makes magnification linear and blurs the pixel art
-    this.texArray = tex;
+    this._uploadAtlas(cv, TL);
     initAnimTable();
     this.portalLayer = T('end_portal_marker');
-    try {
-      this.texSelfTest(n, data);
-    } catch (e) {}
 
     // ---- 2D images
     this.images = {};
@@ -1666,12 +1566,14 @@ class Renderer {
   // tiles past 2048, so the numbers compare with the days before TEX_STACK)
   texSelfTest(n, data) {
     const gl = this.gl,
+      TS = this.tile || 16,
+      TW = TS * TS,
       S = n > 2048 ? 2048 : 0;
     const opaque = (from, to) => {
       const out = [];
       for (let k = from; k < to && out.length < 3; k++) {
         let ok = true;
-        for (let i = k * 256; i < (k + 1) * 256; i += 17) if (data[i * 4 + 3] < 255) {
+        for (let i = k * TW; i < (k + 1) * TW; i += Math.max(17, TW >> 6)) if (data[i * 4 + 3] < 255) {
           ok = false;
           break;
         }
@@ -1709,7 +1611,7 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-      const i = (k * 256 + 8 * 16 + 8) * 4,
+      const i = (k * TW + (TS >> 1) * TS + (TS >> 1)) * 4,
         d = Math.abs(px[0] - data[i]) + Math.abs(px[1] - data[i + 1]) + Math.abs(px[2] - data[i + 2]);
       res.push({
         second: !!S && k >= S,
@@ -2442,7 +2344,7 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       G = this._glint || (this._glint = {});
     if (G[k] !== undefined) return G[k];
     G[k] = null;
-    const src = typeof window !== 'undefined' && window.ETEX && ETEX['misc/enchanted_glint_' + k];
+    const src = typeof window !== 'undefined' && (window.ETEX_OVERRIDE && ETEX_OVERRIDE['misc/enchanted_glint_' + k] || window.ETEX && ETEX['misc/enchanted_glint_' + k]);
     if (src) {
       const im = new Image();
       im.onload = () => {
@@ -3067,10 +2969,181 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
     if (t.default !== undefined) return rgb(t.default);
     return null;
   }
+  // 把一张「每格 TS 像素」的图集画布上传为纹理数组，并更新 tileData / stripCanvas / _spriteAlpha / texArray。
+  // TS=16 是随包图集（init）；高分辨率资源包调用 rebuildAtlas 时按自己的像素重建。
+  _uploadAtlas(cv, TS) {
+    const gl = this.gl,
+      n = this.atlasCount,
+      sc = this.stripCols;
+    const cx = cv.getContext('2d', {willReadFrequently: true});
+    const grid = cx.getImageData(0, 0, cv.width, cv.height).data,
+      data = new Uint8ClampedArray(n * TS * TS * 4);
+    for (let k = 0; k < n; k++) {
+      const x0 = k % sc * TS,
+        y0 = Math.floor(k / sc) * TS;
+      for (let y = 0; y < TS; y++) data.set(grid.subarray(((y0 + y) * cv.width + x0) * 4, ((y0 + y) * cv.width + x0 + TS) * 4), (k * TS + y) * TS * 4);
+    }
+    this.stripCanvas = cv;
+    _spriteAlpha = new Uint8Array(n * TS * TS);
+    for (let i = 0; i < n * TS * TS; i++) _spriteAlpha[i] = data[i * 4 + 3];
+    this.tileData = data;
+    this.tile = ATLAS_TILE = TS;
+    // TEX_STACK tiles one after another are already one TS x TS*TEX_STACK image (a tile is its rows in order), at
+    // every mip level, so a layer is just the next run of tiles; the last layer padded with empty tiles
+    const levels = Math.round(Math.log2(TS)) + 1,
+      F = TEX_STACK,
+      layers = Math.ceil(n / F);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, levels, gl.RGBA8, TS, TS * F, layers);
+    // one mip level of all tiles -> the array
+    const upload = (level, size, px) => {
+      const want = layers * F * size * size * 4;
+      if (px.length < want) {
+        const p = new Uint8Array(want);
+        p.set(px);
+        px = p;
+      }
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, level, 0, 0, 0, size, size * F, layers, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    };
+    let cur = new Uint8Array(data.buffer.slice(0)),
+      size = TS;
+    // pre-multiply-free mip generation that keeps color of transparent texels sane
+    for (let i = 0; i < n * TS * TS; i++) if (cur[i * 4 + 3] === 0) {
+      cur[i * 4] = cur[i * 4 + 1] = cur[i * 4 + 2] = 0;
+    }
+    this.fillTransparent(cur, TS, n);
+    upload(0, TS, cur);
+    // like vanilla: leaves are "cutout_mipped" (alpha is averaged, so distant leaves thin out), while the
+    // other cutout textures (plants, glass, ladders, rails, torches...) are not mipmapped and stay crisp,
+    // so their smaller levels are point-sampled instead of averaged
+    const pointMip = new Uint8Array(n),
+      leafLayers = new Set();
+    for (const b of BLOCKS) if (b && b.key && b.key.endsWith('leaves')) for (const l of Array.isArray(b.tex) ? b.tex : [b.tex]) leafLayers.add(l);
+    for (let k = 0; k < n; k++) {
+      if (leafLayers.has(k)) continue;
+      let cut = true,
+        some = false;
+      for (let i = k * TS * TS; i < (k + 1) * TS * TS; i++) {
+        const al = cur[i * 4 + 3];
+        if (al !== 0 && al !== 255) {
+          cut = false;
+          break;
+        }
+        if (al === 0) some = true;
+      }
+      pointMip[k] = cut && some ? 1 : 0;
+    }
+    for (let l = 1; l < levels; l++) {
+      const ns = size >> 1;
+      const nx = new Uint8Array(ns * ns * n * 4);
+      for (let k = 0; k < n; k++) for (let y = 0; y < ns; y++) for (let x = 0; x < ns; x++) {
+        let r = 0,
+          g = 0,
+          b = 0,
+          a = 0,
+          w = 0;
+        if (pointMip[k]) {
+          const i = ((k * size + y * 2) * size + x * 2) * 4,
+            o = ((k * ns + y) * ns + x) * 4;
+          nx[o] = cur[i];
+          nx[o + 1] = cur[i + 1];
+          nx[o + 2] = cur[i + 2];
+          nx[o + 3] = cur[i + 3];
+          continue;
+        }
+        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+          const i = ((k * size + y * 2 + dy) * size + x * 2 + dx) * 4;
+          const al = cur[i + 3];
+          a += al;
+          const ww = al + 1;
+          r += cur[i] * ww;
+          g += cur[i + 1] * ww;
+          b += cur[i + 2] * ww;
+          w += ww;
+        }
+        const o = ((k * ns + y) * ns + x) * 4;
+        nx[o] = r / w;
+        nx[o + 1] = g / w;
+        nx[o + 2] = b / w;
+        nx[o + 3] = a / 4;
+      }
+      upload(l, ns, nx);
+      cur = nx;
+      size = ns;
+    }
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAX_LEVEL, levels - 1);
+    // anisotropic filtering is intentionally off: on D3D (ANGLE) it also makes magnification linear and blurs the pixel art
+    if (this.texArray && this.texArray !== tex) gl.deleteTexture(this.texArray);
+    this.texArray = tex;
+    this.texLevels = levels;
+    try {
+      this.texSelfTest(n, data);
+    } catch (e) {}
+  }
+  // 按 TS 像素一格重建整张图集：把随包的 16px 贴图最近邻放大到 TS，加上模组条带；资源包覆盖由调用方
+  // （ResourcePacks.apply）随后 setLayer。切回 16 或换成别的分辨率时都走这里。返回是否真的重建了。
+  async rebuildAtlas(TS) {
+    TS = Math.max(16, Math.min(256, Math.round(Math.pow(2, Math.ceil(Math.log2(Math.max(1, TS)))))));
+    if ((this.tile || 16) === TS) return false;
+    const sc = this.stripCols,
+      n = this.atlasCount,
+      rows = Math.ceil(n / sc),
+      base = this._stripImg;
+    if (!base) return false;
+    const cv = document.createElement('canvas');
+    cv.width = sc * TS;
+    cv.height = rows * TS;
+    const cx = cv.getContext('2d', {willReadFrequently: true});
+    cx.imageSmoothingEnabled = false;
+    for (let k = 0; k < n; k++) {
+      const sx = k % sc * 16,
+        sy = Math.floor(k / sc) * 16;
+      cx.drawImage(base, sx, sy, 16, 16, k % sc * TS, Math.floor(k / sc) * TS, TS, TS);
+    }
+    // 模组条带（ASSETS.extra）：同样的 16px 布局，放大到 TS
+    const f = TS / 16,
+      srcOf = x => typeof x === 'string' ? x : x && typeof x.src === 'string' ? x.src : null;
+    for (const e of (ASSETS.extra || [])) {
+      if (!e) continue;
+      if (e.src) {
+        const src = srcOf(e.src);
+        if (!src) continue;
+        const im = await loadImage(src).catch(() => null);
+        if (im) try {
+          cx.drawImage(im, 0, 0, im.width, im.height, 0, Math.floor(e.at / sc) * TS, im.width * f, im.height * f);
+        } catch (err) {}
+        continue;
+      }
+      if (!Array.isArray(e.files)) continue;
+      const ims = await Promise.all(e.files.map(f2 => {
+        const s2 = srcOf(f2);
+        return s2 ? loadImage(s2).catch(() => null) : Promise.resolve(null);
+      }));
+      ims.forEach((im, i) => {
+        if (!im) return;
+        const k = e.at + i;
+        try {
+          cx.drawImage(im, 0, 0, Math.min(16, im.width), Math.min(16, im.width), k % sc * TS, Math.floor(k / sc) * TS, TS, TS);
+        } catch (err) {}
+      });
+    }
+    this._uploadAtlas(cv, TS);
+    try {
+      ItemMeshCache.clear();
+    } catch (e) {}
+    return true;
+  }
   // where a tile (texture layer) sits in stripCanvas
   tileXY(k) {
-    const c = this.stripCols;
-    return [k % c * 16, Math.floor(k / c) * 16];
+    const c = this.stripCols,
+      t = this.tile || 16;
+    return [k % c * t, Math.floor(k / c) * t];
   }
   // a layer drawn again while playing (a mod's icons made per stack: Tinkers' tools in their materials): its 16 x 16
   // RGBA pixels into the texture array (every mip level, point-sampled like the other item sprites), the item mesh's
@@ -3079,14 +3152,15 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
     // (layer k / TEX_STACK, k % TEX_STACK tiles down in it - at every mip level)
     const gl = this.gl,
       F = TEX_STACK,
+      TS = this.tile || 16,
       z = Math.floor(k / F),
       at = k % F;
     const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
     let cur = px,
-      size = 16;
-    for (let l = 0; l < 5; l++) {
+      size = TS;
+    for (let l = 0; l < (this.texLevels || 5); l++) {
       gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, l, 0, at * size, z, size, size, 1, gl.RGBA, gl.UNSIGNED_BYTE, cur);
       const ns = size >> 1;
       if (!ns) break;
@@ -3096,30 +3170,32 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
       size = ns;
     }
     gl.activeTexture(unit);
-    for (let i = 0; i < 256; i++) _spriteAlpha[k * 256 + i] = px[i * 4 + 3];
+    for (let i = 0; i < TS * TS; i++) _spriteAlpha[k * TS * TS + i] = px[i * 4 + 3];
     ItemMeshCache.delete(k);
-    const im = new ImageData(new Uint8ClampedArray(px), 16, 16),
+    const im = new ImageData(new Uint8ClampedArray(px), TS, TS),
       [x, y] = this.tileXY(k);
     this.stripCanvas.getContext('2d').putImageData(im, x, y);
     // (and the tile's pixels kept: the tinted flat icons are drawn from them)
-    if (this.tileData && (k + 1) * 1024 <= this.tileData.length) this.tileData.set(px.subarray ? px.subarray(0, 1024) : px, k * 1024);
+    if (this.tileData && (k + 1) * TS * TS * 4 <= this.tileData.length) this.tileData.set(px.subarray ? px.subarray(0, TS * TS * 4) : px, k * TS * TS * 4);
   }
   // a flat sprite into RGBA pixels (buf, bw wide) at x, y in an S square - as drawFlatIcon draws it (16 -> S - 8, 4 in from
   // the edge, nearest texel picked as the browser does, over what is there), but in the page's own pixels: no canvas drawn
   // from (buildIcons, 11-13)
   flatInto(buf, bw, layer, x, y, S, tint) {
-    const td = this.tileData;
-    if (!td || !(layer >= 0 && (layer + 1) * 1024 <= td.length)) return;
+    const td = this.tileData,
+      TS = this.tile || 16,
+      TW = TS * TS * 4;
+    if (!td || !(layer >= 0 && (layer + 1) * TW <= td.length)) return;
     const D = S - 8,
-      o = layer * 1024,
+      o = layer * TW,
       bh = buf.length / 4 / bw;
     for (let dy = 0; dy < D; dy++) {
       const ty = y + 4 + dy;
       if (ty < 0 || ty >= bh) continue;
-      const sy = Math.min(15, Math.floor(dy * 16 / D));
+      const sy = Math.min(TS - 1, Math.floor(dy * TS / D));
       let p = (ty * bw + x + 4) * 4;
       for (let dx = 0; dx < D; dx++, p += 4) {
-        const q = o + (sy * 16 + Math.min(15, Math.floor(dx * 16 / D))) * 4,
+        const q = o + (sy * TS + Math.min(TS - 1, Math.floor(dx * TS / D))) * 4,
           sa = td[q + 3];
         if (!sa) continue;
         let r = td[q],
@@ -3152,44 +3228,48 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
   // read back of it for a tint, 11-10; drawn straight from the strip the scaled pixels fell a column off here and there)
   drawFlatIcon(ctx, layer, x, y, S, tint) {
     ctx.imageSmoothingEnabled = false;
-    const td = this.tileData;
-    if (!td || !(layer >= 0 && (layer + 1) * 1024 <= td.length)) {
+    const td = this.tileData,
+      TS = this.tile || 16,
+      TW = TS * TS * 4;
+    if (!td || !(layer >= 0 && (layer + 1) * TW <= td.length)) {
       const c = document.createElement('canvas');
-      c.width = 16;
-      c.height = 16;
+      c.width = TS;
+      c.height = TS;
       const cx = c.getContext('2d');
-      cx.drawImage(this.stripCanvas, ...this.tileXY(layer), 16, 16, 0, 0, 16, 16);
+      cx.imageSmoothingEnabled = false;
+      cx.drawImage(this.stripCanvas, ...this.tileXY(layer), TS, TS, 0, 0, TS, TS);
       if (tint) {
-        const d = cx.getImageData(0, 0, 16, 16);
-        for (let i = 0; i < 1024; i += 4) {
+        const d = cx.getImageData(0, 0, TS, TS);
+        for (let i = 0; i < TW; i += 4) {
           d.data[i] = d.data[i] * tint[0] / 255;
           d.data[i + 1] = d.data[i + 1] * tint[1] / 255;
           d.data[i + 2] = d.data[i + 2] * tint[2] / 255;
         }
         cx.putImageData(d, 0, 0);
       }
-      ctx.drawImage(c, 0, 0, 16, 16, x + 4, y + 4, S - 8, S - 8);
+      ctx.drawImage(c, 0, 0, TS, TS, x + 4, y + 4, S - 8, S - 8);
       return;
     }
     const k = this._flatTile || (this._flatTile = {
       c: document.createElement('canvas'),
-      d: new ImageData(16, 16)
+      d: null
     });
-    if (k.c.width !== 16) {
-      k.c.width = 16;
-      k.c.height = 16;
+    if (k.c.width !== TS || !k.d || k.d.width !== TS) {
+      k.c.width = TS;
+      k.c.height = TS;
+      k.d = new ImageData(TS, TS);
     }
-    const o = layer * 1024,
+    const o = layer * TW,
       s = td,
       dd = k.d.data;
-    if (tint) for (let i = 0; i < 1024; i += 4) {
+    if (tint) for (let i = 0; i < TW; i += 4) {
       dd[i] = s[o + i] * tint[0] / 255;
       dd[i + 1] = s[o + i + 1] * tint[1] / 255;
       dd[i + 2] = s[o + i + 2] * tint[2] / 255;
       dd[i + 3] = s[o + i + 3];
-    } else dd.set(s.subarray(o, o + 1024));
+    } else dd.set(s.subarray(o, o + TW));
     k.c.getContext('2d').putImageData(k.d, 0, 0);
-    ctx.drawImage(k.c, 0, 0, 16, 16, x + 4, y + 4, S - 8, S - 8);
+    ctx.drawImage(k.c, 0, 0, TS, TS, x + 4, y + 4, S - 8, S - 8);
   }
 }
 

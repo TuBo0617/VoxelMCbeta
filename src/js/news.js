@@ -467,7 +467,7 @@ const NewsBoard = {
     const t = document.createElement('canvas');
     t.width = 16;
     t.height = 16;
-    t.getContext('2d').drawImage(r.stripCanvas, ...r.tileXY(T('dark_oak_planks')), 16, 16, 0, 0, 16, 16);
+    t.getContext('2d').drawImage(r.stripCanvas, ...r.tileXY(T('dark_oak_planks')), r.tile || 16, r.tile || 16, 0, 0, 16, 16);
     const cv = document.createElement('canvas');
     cv.width = 640;
     cv.height = 480;

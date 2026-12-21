@@ -274,7 +274,7 @@ Renderer.prototype.trimTex = function (trim, armorMat, legs) {
   if (this.entityTex[key]) return key;
   if (this._trimFail && this._trimFail.has(key)) return null;
   const paths = [pat, 'trims/color_palettes/trim_palette', 'trims/color_palettes/' + pal];
-  if (paths.some(p => !(window.ETEX && ETEX[p]))) {
+  if (paths.some(p => !((window.ETEX_OVERRIDE && ETEX_OVERRIDE[p]) || (window.ETEX && ETEX[p])))) {
     (this._trimFail || (this._trimFail = new Set())).add(key);
     return null;
   } // (a trim this game has no texture for)
@@ -328,7 +328,7 @@ Renderer.prototype.tileIcon = function (tex) {
   if (!cv) {
     cv = document.createElement('canvas');
     cv.width = cv.height = 16;
-    cv.getContext('2d').drawImage(this.stripCanvas, ...this.tileXY(T(tex)), 16, 16, 0, 0, 16, 16);
+    cv.getContext('2d').drawImage(this.stripCanvas, ...this.tileXY(T(tex)), this.tile || 16, this.tile || 16, 0, 0, 16, 16);
     cache.set(tex, cv);
   }
   return cv;

@@ -381,10 +381,11 @@ const Cosmetics = (() => {
     if (potCv) return potCv;
     const r = window.game && window.game.renderer;
     if (!r || !r.stripCanvas || typeof ITEM_KEY === 'undefined' || ITEM_KEY.potato === undefined) return null;
-    const [sx, sy] = r.tileXY(ITEMS[ITEM_KEY.potato].tex);
+    const [sx, sy] = r.tileXY(ITEMS[ITEM_KEY.potato].tex),
+      ts = r.tile || 16;
     const cv = document.createElement('canvas');
     cv.width = cv.height = 16;
-    cv.getContext('2d').drawImage(r.stripCanvas, sx, sy, 16, 16, 0, 0, 16, 16);
+    cv.getContext('2d').drawImage(r.stripCanvas, sx, sy, ts, ts, 0, 0, 16, 16);
     return potCv = cv;
   }
   const PRE_IMG = {

@@ -4334,10 +4334,14 @@ ShaderPacks.byId = function (id) {
 };
 
 
-// ---- 资源包（原版式「可用 / 已选」两栏；贴图替换包） ---------------------------------------
-// 支持 Java 版资源包 zip / 文件夹里的 assets/minecraft/textures/block 与 item 下的 PNG：
-// 方块贴图 → 图集对应层；物品贴图 → i_<名字> 层。启用时 renderer.setLayer 写进纹理数组
-// （含 mipmap / 动画帧）并重建物品栏图标；停用 / 排序时从原版像素重新应用。存 localStorage。
+// ---- 资源包（原版式「可用 / 已选」两栏；支持 Java 资源包的多类贴图） -----------------------
+// 支持 Java 版资源包 zip / 文件夹：
+//   assets/minecraft/textures/block|item/**  → 图集对应层（保留包自身分辨率：32x/64x/128x…）
+//   assets/minecraft/textures/entity/**      → 覆盖实体贴图（ETEX）
+//   assets/minecraft/optifine|emf/cem/**      → OptiFine/EMF 实体模型与动画（.jem/.jpm/.properties）
+//   textures/**.png.mcmeta                    → 贴图动画信息
+// 启用时按需要的分辨率重建图集并 setLayer；停用 / 排序从原版像素重新应用。
+// 像素存 IndexedDB（高分辨率远超 localStorage 上限）；启用顺序与小元数据仍存 localStorage。
 function rpB64(u8) {
   let s = '';
   for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
@@ -4358,16 +4362,17 @@ function rpMcText(v) {
 function rpStripExt(name) {
   return String(name || '').replace(/^.*[\\/]/, '').replace(/\.(zip|json)$/i, '');
 }
-// 把一张图（或竖直动画条的一帧）用最近邻缩到 16×16，取出 RGBA 字节
-function rpImgPixels(img, sx, sy, sw) {
+// 把一张图（或竖直动画条的一帧）按最近邻缩/放到 size×size，取出 RGBA 字节
+function rpImgPixels(img, sx, sy, sw, sh, size) {
+  const S = size || 16;
   const cv = document.createElement('canvas');
-  cv.width = 16;
-  cv.height = 16;
+  cv.width = S;
+  cv.height = S;
   const cx = cv.getContext('2d', {willReadFrequently: true});
   cx.imageSmoothingEnabled = false;
-  cx.clearRect(0, 0, 16, 16);
-  if (sw) cx.drawImage(img, sx, sy, sw, sw, 0, 0, 16, 16);else cx.drawImage(img, 0, 0, img.width, img.height, 0, 0, 16, 16);
-  return new Uint8Array(cx.getImageData(0, 0, 16, 16).data.buffer.slice(0));
+  cx.clearRect(0, 0, S, S);
+  cx.drawImage(img, sx || 0, sy || 0, sw || img.width, sh || sw || img.width, 0, 0, S, S);
+  return new Uint8Array(cx.getImageData(0, 0, S, S).data.buffer.slice(0));
 }
 function rpLoadImage(u8) {
   return new Promise((res, rej) => {
@@ -4385,7 +4390,25 @@ function rpLoadImage(u8) {
     img.src = url;
   });
 }
-// 一个 zip 里的方块 / 物品贴图 → {name, desc, src, imgs, skipped, filesN}
+// 把 from×from 的 RGBA 像素最近邻缩/放到 to×to（不同分辨率的资源包混用时）
+function rpScalePx(px, from, to) {
+  if (from === to) return px;
+  const out = new Uint8Array(to * to * 4);
+  for (let y = 0; y < to; y++) {
+    const sy = Math.max(0, Math.min(from - 1, Math.floor(y * from / to)));
+    for (let x = 0; x < to; x++) {
+      const sx = Math.max(0, Math.min(from - 1, Math.floor(x * from / to)));
+      const si = (sy * from + sx) * 4,
+        di = (y * to + x) * 4;
+      out[di] = px[si];
+      out[di + 1] = px[si + 1];
+      out[di + 2] = px[si + 2];
+      out[di + 3] = px[si + 3];
+    }
+  }
+  return out;
+}
+// 一个 zip 里的各类文件 → {name, desc, src, imgs, ent, cem, mcmeta, skipped, filesN}
 async function rpCollectFromZip(file) {
   if (typeof fflate === 'undefined' || !fflate.unzipSync) throw new Error('zip 解包器（fflate）没有加载，无法读取 zip');
   if (file.size > 64 * 1024 * 1024) throw new Error('zip 太大（超过 64 MB）');
@@ -4398,52 +4421,91 @@ async function rpCollectFromZip(file) {
     throw new Error('无法解压：它可能不是 zip 文件，或者已经损坏');
   }
   let meta = null;
-  const imgs = [];
+  const imgs = [],
+    ent = [],
+    cem = {},
+    mcmeta = {},
+    other = {};
   let skipped = 0,
     filesN = 0;
   for (const raw of Object.keys(unz)) {
     const path = raw.replace(/\\/g, '/').replace(/^\.\//, '');
     if (/(^|\/)(__MACOSX|\.DS_Store)/.test(path)) continue;
+    const u8 = unz[raw];
+    if (!u8 || !u8.length) continue;
     if (/(^|\/)pack\.mcmeta$/i.test(path)) {
       try {
-        meta = JSON.parse(vuiTextDecode(unz[raw]));
+        meta = JSON.parse(vuiTextDecode(u8));
       } catch (e) {}
       continue;
     }
-    if (!/\.png$/i.test(path)) continue;
-    const m = /^assets\/([^/]+)\/textures\/(block|item)\/(.+)\.png$/i.exec(path) || /^textures\/(block|item)\/(.+)\.png$/i.exec(path);
-    if (!m || m.length === 3 && /^assets\//i.test(path)) {
-      if (/\/textures\//i.test(path)) skipped++;
+    // OptiFine / EMF CEM：assets/minecraft/optifine/cem/** 或 assets/minecraft/emf/cem/**
+    const cm = /^assets\/minecraft\/(?:optifine|emf)\/cem\/(.+\.(?:jem|jpm|properties))$/i.exec(path);
+    if (cm) {
+      if (u8.length <= 8 * 1024 * 1024) {
+        cem[cm[1]] = vuiTextDecode(u8);
+        filesN++;
+      } else skipped++;
+      continue;
+    }
+    // 贴图动画的 .mcmeta（textures/**.png.mcmeta）
+    if (/\.png\.mcmeta$/i.test(path)) {
+      const mm = /^assets\/minecraft\/textures\/(.+)\.png\.mcmeta$/i.exec(path);
+      if (mm) {
+        try {
+          mcmeta[mm[1]] = JSON.parse(vuiTextDecode(u8));
+        } catch (e) {}
+      }
+      continue;
+    }
+    if (!/\.png$/i.test(path)) {
+      if (/\/(textures|models|blockstates|sounds|lang|shaders|font|atlases)\//i.test(path)) skipped++;
       continue;
     }
     let ns = 'minecraft',
-      dir,
-      rest;
-    if (m.length === 4) {
+      rest = null;
+    let m = /^assets\/([^/]+)\/textures\/(.+)$/i.exec(path);
+    if (m) {
       ns = m[1];
-      dir = m[2].toLowerCase();
-      rest = m[3];
-    } else {
-      dir = m[1].toLowerCase();
       rest = m[2];
+    } else {
+      m = /^textures\/(.+)$/i.exec(path);
+      if (m) rest = m[1];
+    }
+    if (!m) {
+      if (/\/textures\//i.test(path)) skipped++;
+      continue;
     }
     if (ns !== 'minecraft') {
       skipped++;
       continue;
     }
-    const base = rest.split('/').pop();
-    const u8 = unz[raw];
-    if (!u8 || !u8.length || u8.length > 6 * 1024 * 1024) {
+    if (u8.length > 6 * 1024 * 1024) {
       skipped++;
       continue;
     }
-    imgs.push({
-      dir,
-      base,
-      u8,
-      path
-    });
-    filesN++;
+    const seg = rest.split('/'),
+      top = seg[0].toLowerCase(),
+      base = seg[seg.length - 1].replace(/\.png$/i, '');
+    if (top === 'block' || top === 'item') {
+      imgs.push({
+        dir: top,
+        base,
+        u8,
+        path
+      });
+      filesN++;
+    } else if (top === 'entity' || (typeof ETEX !== 'undefined' && ETEX[rest.replace(/\.png$/i, '')] !== undefined)) {
+      ent.push({
+        key: rest.replace(/\.png$/i, ''),
+        u8,
+        path
+      });
+      filesN++;
+    } else {
+      other[top] = (other[top] || 0) + 1;
+      skipped++;
+    }
   }
   let desc = '';
   try {
@@ -4454,6 +4516,10 @@ async function rpCollectFromZip(file) {
     desc,
     src: file.name,
     imgs,
+    ent,
+    cem,
+    mcmeta,
+    other,
     skipped,
     filesN
   };
@@ -4462,7 +4528,11 @@ async function rpCollectFromZip(file) {
 async function rpCollectFromFolder(files) {
   const root = ((files[0] && files[0].webkitRelativePath) || '资源包').split('/')[0] || '资源包';
   let meta = null;
-  const imgs = [];
+  const imgs = [],
+    ent = [],
+    cem = {},
+    mcmeta = {},
+    other = {};
   let skipped = 0,
     filesN = 0;
   for (const f of files) {
@@ -4475,25 +4545,39 @@ async function rpCollectFromFolder(files) {
       } catch (e) {}
       continue;
     }
-    if (!/\.png$/i.test(rel)) continue;
-    const m = /^assets\/([^/]+)\/textures\/(block|item)\/(.+)\.png$/i.exec(rel) || /^textures\/(block|item)\/(.+)\.png$/i.exec(rel);
-    if (!m) {
-      if (/\/textures\//i.test(rel)) skipped++;
+    const cm = /^assets\/minecraft\/(?:optifine|emf)\/cem\/(.+\.(?:jem|jpm|properties))$/i.exec(rel);
+    if (cm) {
+      if (f.size <= 8 * 1024 * 1024) {
+        cem[cm[1]] = await f.text();
+        filesN++;
+      } else skipped++;
+      continue;
+    }
+    if (/\.png\.mcmeta$/i.test(rel)) {
+      const mm = /^assets\/minecraft\/textures\/(.+)\.png\.mcmeta$/i.exec(rel);
+      if (mm) {
+        try {
+          mcmeta[mm[1]] = JSON.parse(await f.text());
+        } catch (e) {}
+      }
+      continue;
+    }
+    if (!/\.png$/i.test(rel)) {
+      if (/\/(textures|models|blockstates|sounds|lang|shaders|font|atlases)\//i.test(rel)) skipped++;
       continue;
     }
     let ns = 'minecraft',
-      dir,
-      rest;
-    if (m.length === 4) {
+      rest = null;
+    let m = /^assets\/([^/]+)\/textures\/(.+)$/i.exec(rel);
+    if (m) {
       ns = m[1];
-      dir = m[2].toLowerCase();
-      rest = m[3];
-    } else {
-      dir = m[1].toLowerCase();
       rest = m[2];
+    } else {
+      m = /^textures\/(.+)$/i.exec(rel);
+      if (m) rest = m[1];
     }
-    if (ns !== 'minecraft') {
-      skipped++;
+    if (!m || ns !== 'minecraft') {
+      if (/\/textures\//i.test(rel) || ns !== 'minecraft') skipped++;
       continue;
     }
     if (f.size > 6 * 1024 * 1024) {
@@ -4501,13 +4585,29 @@ async function rpCollectFromFolder(files) {
       continue;
     }
     try {
-      imgs.push({
-        dir,
-        base: rest.split('/').pop(),
-        u8: new Uint8Array(await f.arrayBuffer()),
-        path: rel
-      });
-      filesN++;
+      const seg = rest.split('/'),
+        top = seg[0].toLowerCase(),
+        base = seg[seg.length - 1].replace(/\.png$/i, ''),
+        u8 = new Uint8Array(await f.arrayBuffer());
+      if (top === 'block' || top === 'item') {
+        imgs.push({
+          dir: top,
+          base,
+          u8,
+          path: rel
+        });
+        filesN++;
+      } else if (top === 'entity' || (typeof ETEX !== 'undefined' && ETEX[rest.replace(/\.png$/i, '')] !== undefined)) {
+        ent.push({
+          key: rest.replace(/\.png$/i, ''),
+          u8,
+          path: rel
+        });
+        filesN++;
+      } else {
+        other[top] = (other[top] || 0) + 1;
+        skipped++;
+      }
     } catch (e) {
       skipped++;
     }
@@ -4521,22 +4621,25 @@ async function rpCollectFromFolder(files) {
     desc,
     src: root + '/',
     imgs,
+    ent,
+    cem,
+    mcmeta,
+    other,
     skipped,
     filesN
   };
 }
-// 解出一包贴图的像素（16×16 RGBA，动画贴图拆成多帧）
+// 解出一包贴图：方块/物品按资源包自身分辨率（像素原样保留），动画帧按 ASSETS.anims 拆；实体贴图转 data URL；CEM 文本原样
 async function rpBuildPack(col) {
-  if (!col.imgs.length) {
-    throw new Error(col.filesN || col.skipped ? '找到的贴图都对不上本复刻版的路径（需要 assets/minecraft/textures/block 或 item 下的 PNG）' : '没有找到 assets/minecraft/textures/block 或 item 下的 PNG 贴图（可能不是 Java 版资源包）');
-  }
-  if (col.imgs.length > 2500) throw new Error('这个包里的贴图太多了（' + col.imgs.length + ' 张，最多 2500 张）');
-  const px = new Map();
-  let matched = 0,
-    unmatched = 0,
+  const imgs = col.imgs || [];
+  if (imgs.length > 2500) throw new Error('这个包里的方块 / 物品贴图太多了（' + imgs.length + ' 张，最多 2500 张）');
+  // 1) 解码并匹配图集层，同时确定包的分辨率（最大宽度，至少 16；上限 512）
+  const list = [];
+  const widths = new Map();
+  let size = 16,
     skipped = col.skipped || 0,
-    frames = 0;
-  for (const it of col.imgs) {
+    unmatched = 0;
+  for (const it of imgs) {
     let layer = -1;
     if (it.dir === 'block') {
       if (ASSETS.tiles[it.base] !== undefined) layer = ASSETS.tiles[it.base];
@@ -4552,43 +4655,161 @@ async function rpBuildPack(col) {
       skipped++;
       continue;
     }
+    if (!(img.width > 0) || img.width > 512) {
+      skipped++;
+      continue;
+    }
+    let nFrames = 1;
+    if (img.height > img.width && img.height % img.width === 0) nFrames = Math.floor(img.height / img.width);
+    widths.set(img.width, (widths.get(img.width) || 0) + 1);
+    if (img.width > size) size = img.width;
+    list.push({
+      layer,
+      img,
+      nFrames,
+      base: it.base
+    });
+  }
+  // 分辨率取众数（资源包混有少量更高分辨率的贴图——Faithful 64x 里告示牌是 128、有一张 256——按最大值建图集会
+  // 爆内存）；夹在 16..128 之间，个别更高的按最近邻缩到该尺寸
+  {
+    let best = 0,
+      pick = 16;
+    for (const [w, n] of widths) {
+      if (w < 16) continue;
+      if (n > best || n === best && w > pick) {
+        best = n;
+        pick = w;
+      }
+    }
+    size = Math.max(16, Math.min(128, pick));
+  }
+  // 2) 读出像素（统一到包的分辨率 size×size），动画按 ASSETS.anims 的帧数拆
+  const px = new Map();
+  let matched = 0,
+    frames = 0;
+  for (const {layer, img, nFrames, base} of list) {
     try {
-      const anim = it.dir === 'block' && ASSETS.anims ? ASSETS.anims[it.base] | 0 : 0;
-      if (anim > 1) {
-        if (img.height > img.width && img.height % img.width === 0) {
-          const n = Math.min(anim, Math.floor(img.height / img.width));
-          for (let i = 0; i < n; i++) {
-            px.set(layer + i, rpImgPixels(img, 0, i * img.width, img.width));
-            frames++;
-          }
-        } else {
-          const p = rpImgPixels(img, 0, 0, 0);
+      const anim = (ASSETS.anims && ASSETS.anims[base]) | 0;
+      if (anim > 1 && nFrames >= 2) {
+        const n = Math.min(anim, nFrames);
+        for (let i = 0; i < n; i++) {
+          px.set(layer + i, rpImgPixels(img, 0, i * img.width, img.width, img.width, size));
+          frames++;
+        }
+      } else {
+        const p = rpImgPixels(img, 0, 0, img.width, nFrames > 1 ? img.width : img.height, size);
+        if (anim > 1) {
           for (let i = 0; i < anim; i++) {
             px.set(layer + i, p.slice());
             frames++;
           }
-        }
-      } else px.set(layer, rpImgPixels(img, 0, 0, 0));
+        } else px.set(layer, p);
+      }
       matched++;
     } catch (e) {
       skipped++;
     }
   }
-  if (!matched) throw new Error('找到了 ' + col.imgs.length + ' 张方块 / 物品贴图，但都对不上本复刻版的贴图名（可能是模组包或基岩版资源包）');
+  // 3) 实体贴图 → data URL（ETEX 的格式）
+  const ent = new Map();
+  for (const e of (col.ent || [])) {
+    try {
+      ent.set(e.key, 'data:image/png;base64,' + rpB64(e.u8));
+    } catch (err) {}
+  }
+  const cemN = col.cem ? Object.keys(col.cem).length : 0;
+  if (!matched && !ent.size && !cemN) {
+    throw new Error(imgs.length || col.filesN ? '找到的贴图都对不上本复刻版的贴图名（需要 assets/minecraft/textures/block 或 item 下的 PNG）' : '没有找到 assets/minecraft/textures/block 或 item 下的 PNG 贴图（可能不是 Java 版资源包）');
+  }
   return {
     id: 'rp:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: String(col.name || '资源包').slice(0, 48),
     desc: col.desc || '',
     src: col.src || '',
     at: Date.now(),
+    tileSize: matched ? size : 16,
     px,
+    ent,
+    cem: cemN ? col.cem : null,
+    mcmeta: col.mcmeta && Object.keys(col.mcmeta).length ? col.mcmeta : null,
     stats: {
-      tiles: px.size,
+      tiles: matched,
       files: matched,
       unmatched,
       skipped,
-      frames
+      frames,
+      entity: ent.size,
+      cem: cemN,
+      size: matched ? size : 16
     }
+  };
+}
+// 资源包像素的 IndexedDB 仓库：高分辨率（64x/128x）的像素体积远超 localStorage 上限（约 5 MB）
+const RPStore = {
+  DB: 'voxelmc-resource-packs',
+  STORE: 'packs',
+  _db: null,
+  open() {
+    if (this._db) return Promise.resolve(this._db);
+    if (typeof indexedDB === 'undefined') return Promise.reject(new Error('indexedDB 不可用'));
+    return new Promise((res, rej) => {
+      let q;
+      try {
+        q = indexedDB.open(this.DB, 1);
+      } catch (e) {
+        return rej(e);
+      }
+      q.onupgradeneeded = () => {
+        const db = q.result;
+        if (!db.objectStoreNames.contains(this.STORE)) db.createObjectStore(this.STORE, {keyPath: 'id'});
+      };
+      q.onsuccess = () => {
+        this._db = q.result;
+        res(q.result);
+      };
+      q.onerror = () => rej(q.error || new Error('indexedDB open failed'));
+    });
+  },
+  all() {
+    return this.open().then(db => new Promise((res, rej) => {
+      const t = db.transaction(this.STORE, 'readonly');
+      const rq = t.objectStore(this.STORE).getAll();
+      rq.onsuccess = () => res(rq.result || []);
+      rq.onerror = () => rej(rq.error || t.error);
+    }));
+  }
+};
+function rpPackToRow(p) {
+  return {
+    id: p.id,
+    name: p.name,
+    desc: p.desc || '',
+    src: p.src || '',
+    at: p.at || 0,
+    stats: p.stats || {},
+    tileSize: p.tileSize || 16,
+    px: [...(p.px || new Map())].map(([k, v]) => [k, v instanceof Uint8Array ? v : new Uint8Array(v)]),
+    ent: [...(p.ent || new Map())],
+    cem: p.cem || null,
+    mcmeta: p.mcmeta || null
+  };
+}
+function rpRowToPack(r) {
+  const px = new Map((r.px || []).map(([k, v]) => [+k, v instanceof Uint8Array ? v : new Uint8Array(v)]));
+  const ent = new Map((r.ent || []).map(([k, v]) => [k, v]));
+  return {
+    id: r.id,
+    name: r.name,
+    desc: r.desc || '',
+    src: r.src || '',
+    at: r.at || 0,
+    stats: r.stats || {},
+    tileSize: r.tileSize || 16,
+    px,
+    ent,
+    cem: r.cem || null,
+    mcmeta: r.mcmeta || null
   };
 }
 const ResourcePacks = {
@@ -4596,58 +4817,146 @@ const ResourcePacks = {
   packs: [],
   order: [],
   loaded: false,
+  ready: false,
   saveFailed: false,
+  _initP: null,
   _base: null,
+  _baseT: 0,
   _touched: [],
+  _entApplied: null,
+  // 旧存档（localStorage 里带整包像素的 v1 格式）同步读入；新格式只放顺序与小元数据
   load() {
     if (this.loaded) return;
     this.loaded = true;
     try {
       const raw = JSON.parse(localStorage.getItem(this.KEY) || 'null');
-      if (!raw || !Array.isArray(raw.packs)) return;
-      const packs = [];
+      if (!raw || typeof raw !== 'object') return;
+      if (Array.isArray(raw.order)) this.order = raw.order.slice();
+      if (!Array.isArray(raw.packs)) return;
       for (const p of raw.packs) {
-        if (!p || !p.id || !p.name || !Array.isArray(p.px)) continue;
+        if (!p || !p.id || !p.name) continue;
         try {
-          packs.push({
+          const px = new Map(Array.isArray(p.px) ? p.px.map(([k, v]) => [+k, rpB64Dec(v)]) : []);
+          this.packs.push({
             id: p.id,
             name: p.name,
             desc: p.desc || '',
             src: p.src || '',
             at: p.at || 0,
             stats: p.stats || {},
-            px: new Map(p.px.map(([k, v]) => [+k, rpB64Dec(v)]))
+            tileSize: p.tileSize || 16,
+            px,
+            ent: new Map(),
+            cem: p.cem || null,
+            _fromLocal: true
           });
-        } catch (e) {/* 坏掉的一个包不拖累别的 */}
+        } catch (e) {}
       }
-      this.packs = packs;
-      this.order = (Array.isArray(raw.order) ? raw.order : []).filter(id => packs.some(p => p.id === id));
     } catch (e) {
       console.warn('[资源包] 读取本机存档失败', e);
     }
   },
+  // 异步：从 IndexedDB 取回包像素（高分辨率包在里面），合并到 packs
+  init() {
+    if (this._initP) return this._initP;
+    this.load();
+    this._initP = (async () => {
+      let rows = [];
+      try {
+        rows = await RPStore.all();
+      } catch (e) {
+        console.warn('[资源包] IndexedDB 读取失败', e);
+      }
+      for (const r of rows) {
+        if (!r || !r.id) continue;
+        try {
+          const pk = rpRowToPack(r);
+          const i = this.packs.findIndex(p => p.id === pk.id);
+          if (i >= 0) this.packs[i] = pk;else this.packs.push(pk);
+        } catch (e) {}
+      }
+      this.order = this.order.filter(id => this.packs.some(p => p.id === id));
+      this.ready = true;
+      if (this.packs.some(p => p._fromLocal)) this.save();
+      return this;
+    })();
+    return this._initP;
+  },
   save() {
+    // 顺序与小元数据放 localStorage（同步、很小）
+    const meta = this.packs.map(p => ({
+      id: p.id,
+      name: p.name,
+      desc: p.desc,
+      src: p.src,
+      at: p.at,
+      stats: p.stats,
+      tileSize: p.tileSize || 16
+    }));
     try {
       localStorage.setItem(this.KEY, JSON.stringify({
-        v: 1,
-        packs: this.packs.map(p => ({
-          id: p.id,
-          name: p.name,
-          desc: p.desc,
-          src: p.src,
-          at: p.at,
-          stats: p.stats,
-          px: [...p.px].map(([k, v]) => [k, rpB64(v)])
-        })),
-        order: this.order
+        v: 2,
+        order: this.order,
+        packs: meta
       }));
       this.saveFailed = false;
-      return true;
     } catch (e) {
       this.saveFailed = true;
-      console.warn('[资源包] 保存失败（可能太大）', e);
-      return false;
+      console.warn('[资源包] 保存顺序失败', e);
     }
+    this._persist();
+  },
+  // 像素进 IndexedDB（异步、可能很大）；写不了才退回旧办法塞 localStorage
+  _persist() {
+    clearTimeout(this._persistT);
+    this._persistT = setTimeout(async () => {
+      try {
+        const db = await RPStore.open();
+        const ids = new Set(this.packs.map(p => p.id));
+        await new Promise((res, rej) => {
+          const t = db.transaction(RPStore.STORE, 'readwrite'),
+            st = t.objectStore(RPStore.STORE);
+          for (const p of this.packs) {
+            try {
+              st.put(rpPackToRow(p));
+            } catch (e) {}
+          }
+          try {
+            const rq = st.getAllKeys();
+            rq.onsuccess = () => {
+              for (const k of rq.result || []) if (!ids.has(k)) st.delete(k);
+            };
+          } catch (e) {}
+          t.oncomplete = () => res();
+          t.onerror = () => rej(t.error || new Error('idb write failed'));
+          t.onabort = () => rej(t.error || new Error('idb write aborted'));
+        });
+        this.saveFailed = false;
+      } catch (e) {
+        // IndexedDB 不可用：退回 v1（整包像素 b64 进 localStorage）
+        try {
+          localStorage.setItem(this.KEY, JSON.stringify({
+            v: 1,
+            order: this.order,
+            packs: this.packs.map(p => ({
+              id: p.id,
+              name: p.name,
+              desc: p.desc,
+              src: p.src,
+              at: p.at,
+              stats: p.stats,
+              tileSize: p.tileSize || 16,
+              px: [...p.px].map(([k, v]) => [k, rpB64(v)]),
+              cem: p.cem || null
+            }))
+          }));
+          this.saveFailed = false;
+        } catch (e2) {
+          this.saveFailed = true;
+          console.warn('[资源包] 保存失败（可能太大）', e2);
+        }
+      }
+    }, 50);
   },
   get(id) {
     return this.packs.find(p => p.id === id) || null;
@@ -4665,32 +4974,81 @@ const ResourcePacks = {
     this.order = this.order.filter(x => x !== id);
     this.save();
   },
-  // 把「已选」按顺序应用到图集；返回 {ok, tiles, packs}
-  apply(g) {
+  // 把「已选」按顺序应用到图集（异步：高分辨率包要重建整张图集）。返回 {ok, tiles, packs, tile}
+  async apply(g) {
     const r = g && g.renderer;
     if (!r || !r.tileData || typeof r.setLayer !== 'function') return {
       ok: false,
       reason: '渲染器还没准备好'
     };
-    if (!this._base) this._base = new Uint8ClampedArray(r.tileData);
-    const base = this._base;
-    // 先把上次改过的层还原成原版贴图
-    for (const k of this._touched || []) {
-      if ((k + 1) * 1024 <= base.length) r.setLayer(k, base.subarray(k * 1024, k * 1024 + 1024));
+    if (this._initP && !this.ready) {
+      try {
+        await this._initP;
+      } catch (e) {}
     }
-    const touched = new Set();
-    let n = 0;
-    // order 从上到下 = 优先级从高到低 → 从后往前应用，最上面（最后应用）的覆盖赢
+    // 启用的包，从低优先级到高优先级（order 从上到下 = 优先级高到低）
+    const enabled = [];
     for (let i = this.order.length - 1; i >= 0; i--) {
       const p = this.get(this.order[i]);
-      if (!p) continue;
-      for (const [k, px] of p.px) {
-        r.setLayer(k, px);
+      if (p) enabled.push(p);
+    }
+    // 需要的分辨率：启用包里最大的那份，向上取到 2 的幂（至少 16，最多 256）
+    let need = 16;
+    for (const p of enabled) need = Math.max(need, p.tileSize || 16);
+    need = Math.max(16, Math.min(256, Math.round(Math.pow(2, Math.ceil(Math.log2(need))))));
+    // 分辨率变了 → 重建整张图集（原版 16px 贴图放大到 need，模组条带一起）
+    if ((r.tile || 16) !== need) await r.rebuildAtlas(need);
+    const curT = r.tile || 16;
+    if (this._base && this._baseT === curT && this._base.length === r.tileData.length) {
+      // 同一分辨率：把上次改过的层还原成底图，再叠加
+      const TT = curT * curT * 4;
+      for (const k of (this._touched || [])) r.setLayer(k, this._base.subarray(k * TT, (k + 1) * TT));
+    } else {
+      this._base = r.tileData.slice();
+      this._baseT = curT;
+    }
+    this._touched = [];
+    const touched = new Set();
+    let n = 0;
+    const etex = {},
+      cem = {};
+    for (const p of enabled) {
+      const ps = p.tileSize || 16;
+      for (const [k, v] of p.px) {
+        const vv = ps === curT ? v : rpScalePx(v, ps, curT);
+        r.setLayer(k, vv);
         touched.add(k);
       }
+      if (p.ent) for (const [k, v] of p.ent) etex[k] = v;
+      if (p.cem) for (const k in p.cem) cem[k] = p.cem[k];
       n++;
     }
     this._touched = [...touched];
+    // 实体贴图覆盖：Renderer.etex() 先看 ETEX_OVERRIDE
+    window.ETEX_OVERRIDE = etex;
+    window.CEM_FILES = cem;
+    // 实体贴图变了：清掉渲染器的实体贴图缓存（下次重取）
+    let entChanged = false;
+    const prev = this._entApplied || {};
+    if (Object.keys(prev).length !== Object.keys(etex).length) entChanged = true; else for (const k in etex) if (prev[k] !== etex[k]) {
+      entChanged = true;
+      break;
+    }
+    if (entChanged) {
+      try {
+        for (const k of Object.keys(r.entityTex || {})) if (k[0] === '@') delete r.entityTex[k];
+        for (const k of Object.keys(r.images || {})) if (k[0] === '@') delete r.images[k];
+        // etex() 用 _etexWait 做「已开始加载」的防重入标记、加载完不删：清缓存时要一并清，否则永远返回 null
+        if (r._etexWait) for (const k of [...r._etexWait]) if (k[0] === '@') r._etexWait.delete(k);
+      } catch (e) {}
+    }
+    this._entApplied = etex;
+    // CEM（动作优化）：模型与动画重新装填
+    try {
+      if (window.CEM && typeof CEM.apply === 'function') CEM.apply(g);
+    } catch (e) {
+      console.warn('[资源包] CEM 应用失败', e);
+    }
     // 物品栏 / 合成 / 方块图标是从贴图预先画好的：重建一次才会变
     try {
       if (typeof r.buildIcons === 'function') r.buildIcons();
@@ -4703,7 +5061,8 @@ const ResourcePacks = {
     return {
       ok: true,
       tiles: touched.size,
-      packs: n
+      packs: n,
+      tile: curT
     };
   }
 };
@@ -4752,6 +5111,13 @@ class ResourcePacksScreen extends MenuScreen {
     this.selected = [];
     ResourcePacks.load();
     rpSetupDrop();
+    // 包像素存在 IndexedDB 里（异步回来）：到了再刷新列表
+    ResourcePacks.init().then(() => {
+      try {
+        this.rowsOf();
+      } catch (e) {}
+      if (this.game && this.game.ui && this.game.ui.screen === this) this.layout();
+    }).catch(() => {});
   }
   kbWidgets() {
     return (this.hits || []).filter(h => h.kb && h.enabled !== false);
@@ -4970,22 +5336,23 @@ class ResourcePacksScreen extends MenuScreen {
   }
   applyNow() {
     const g = this.game;
-    try {
-      const r = ResourcePacks.apply(g);
-      if (r.ok) this.msg = {
-        text: '已应用：' + r.packs + ' 个资源包 · ' + r.tiles + ' 张贴图' + (ResourcePacks.saveFailed ? '（太大，本次会话有效，重启后需重新导入）' : '（已保存，下次启动自动生效）'),
+    ResourcePacks.apply(g).then(r => {
+      if (r && r.ok) this.msg = {
+        text: '已应用：' + r.packs + ' 个资源包 · ' + r.tiles + ' 张贴图' + (r.tile > 16 ? ' · ' + r.tile + '×' + r.tile : '') + (ResourcePacks.saveFailed ? '（太大，本次会话有效，重启后需重新导入）' : '（已保存，下次启动自动生效）'),
         color: '#9fe08f'
       };else this.msg = {
-        text: '暂时不能应用：' + r.reason,
+        text: '暂时不能应用：' + (r && r.reason || ''),
         color: '#ff8a80'
       };
-    } catch (e) {
+      if (g.ui && g.ui.screen === this) this.layout();
+    }).catch(e => {
       console.warn('[资源包] 应用失败', e);
       this.msg = {
         text: '应用资源包时出错：' + (e && e.message || e),
         color: '#ff8a80'
       };
-    }
+      if (g.ui && g.ui.screen === this) this.layout();
+    });
   }
   confirmDeletePack(pack) {
     const g = this.game;
@@ -5283,15 +5650,13 @@ const VS_PARTICLE_CAP = {
     } catch (e) {}
     // 资源包要重建图标（较慢）：等标题画面稳定了再做
     setTimeout(() => {
-      try {
-        ResourcePacks.load();
+      ResourcePacks.init().then(() => {
         if (ResourcePacks.order.length && g.renderer && g.renderer.tileData && g.ui) {
-          const r = ResourcePacks.apply(g);
-          if (r && r.ok) console.info('[资源包] 已应用 ' + r.packs + ' 个包，' + r.tiles + ' 张贴图');
+          return ResourcePacks.apply(g).then(r => {
+            if (r && r.ok) console.info('[资源包] 已应用 ' + r.packs + ' 个包，' + r.tiles + ' 张贴图');
+          });
         }
-      } catch (e) {
-        console.warn('[资源包] 启动时应用失败', e);
-      }
+      }).catch(e => console.warn('[资源包] 启动时应用失败', e));
     }, 700);
   };
   setTimeout(boot, 300);

@@ -1141,14 +1141,16 @@ function itemSpriteMesh(layer) {
     for (const k in h) HI_SPRITES.set(ASSETS.tiles[k], h[k]);
   }
   const a = _spriteAlpha,
-    hi = HI_SPRITES.get(layer);
-  // N pixels a side, each pixel in a 16 x 16 tile (a 32 x 32 sprite: its quarter, top left, top right, bottom left, bottom right)
+    hi = HI_SPRITES.get(layer),
+    TS = (typeof ATLAS_TILE !== 'undefined' ? ATLAS_TILE : 16) || 16;
+  // N pixels a side, each pixel in a 16 x 16 grid (a 32 x 32 sprite: its quarter, top left, top right, bottom left, bottom right)
+  // （贴图本身是 TS 像素一格：alpha 按比例取样，UV 仍按 16 格算，几何形状不随分辨率变）
   const N = hi !== undefined ? 32 : 16,
     tileOf = (x, y) => hi !== undefined ? hi + (y >> 4 << 1) + (x >> 4) : layer;
   const buf = new MeshBuffer(N === 32 ? 2048 : 512);
   const t = 1 / 32,
     px = 1 / N;
-  const opaque = (x, y) => x >= 0 && y >= 0 && x < N && y < N && a[tileOf(x, y) * 256 + (y & 15) * 16 + (x & 15)] > 0;
+  const opaque = (x, y) => x >= 0 && y >= 0 && x < N && y < N && a[tileOf(x, y) * TS * TS + Math.min(TS - 1, ((y & 15) * TS / 16) | 0) * TS + Math.min(TS - 1, ((x & 15) * TS / 16) | 0)] > 0;
   const V = (x, y, z, u, v, sh, l = layer) => buf.v(x, y, z, u, v, l, 0, 255, 255, 255, Math.round(sh * 255), 255, 0, 0);
   // front (+z) and back: one square, or one per quarter
   const faces = (x0, y0, s, l) => {

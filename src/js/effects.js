@@ -583,7 +583,7 @@ Renderer.prototype.stackIcon = function (id, st) {
     const tmp = document.createElement('canvas');
     tmp.width = tmp.height = 16;
     const x = tmp.getContext('2d');
-    x.drawImage(this.stripCanvas, ...this.tileXY(T(l)), 16, 16, 0, 0, 16, 16);
+    x.drawImage(this.stripCanvas, ...this.tileXY(T(l)), this.tile || 16, this.tile || 16, 0, 0, 16, 16);
     if (col) {
       const d = x.getImageData(0, 0, 16, 16);
       for (let i = 0; i < 1024; i += 4) {
