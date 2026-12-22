@@ -47,6 +47,8 @@ EXPECT_MISC = 7
 # 已经整个删掉的源码段：外壳里还有，但重建时整段丢掉（连标记一起），页面里不再出现
 #   js/shareholders.js — 股东名单，本项目去掉了 B站 账号体系，这个界面一并删除
 DROPPED = {"js/shareholders.js"}
+# 外壳里没有分段标记、需要额外内联的脚本（src/js/ 下）
+EXTRA_JS = ["rp_imgmap.js"]
 DROP_MARKERS = EXPECT_MARKERS - len(DROPPED)
 DROP_JS = EXPECT_JS - sum(1 for d in DROPPED if d.startswith("js/"))
 
@@ -523,6 +525,24 @@ def main():
     new_page, misc_used, dropped = build(page)
     if misc_used != EXPECT_MISC:
         sys.exit("misc 段数异常：%d（应为 %d）" % (misc_used, EXPECT_MISC))
+
+    # 新增的、外壳里没有对应分段标记的脚本：作为普通 <script> 追加在 </body> 前
+    # （rp_imgmap.js：521 个界面 / 环境贴图键 -> 原版纹理路径，资源包系统用）
+    for extra in EXTRA_JS:
+        epath = os.path.join(SRC, "js", extra)
+        if not os.path.isfile(epath):
+            sys.exit("缺少新增脚本：%s" % epath)
+        body = open(epath, encoding="utf-8").read().rstrip("\n") + "\n"
+        if "</script>" in body:
+            sys.exit("%s 里有 </script>，无法内联" % extra)
+        tag = "<script>/* extra: js/%s */\n%s</script>\n" % (extra, body)
+        # 必须插在其它脚本之前：screens.js 加载时就要读 RP_IMG_MAP 建反查表
+        bpos = new_page.find("<body")
+        if bpos < 0 or ">" not in new_page[bpos:bpos + 200]:
+            sys.exit("页面里找不到 <body>")
+        at = new_page.index(">", bpos) + 1
+        new_page = new_page[:at] + "\n" + tag + new_page[at:]
+        log("追加脚本：js/%s（%.1f KB）" % (extra, len(body) / 1024))
 
     # 外壳本来就没有这一段（本项目自己发的整页）时 dropped=0，也算正常
     if dropped not in (len(DROPPED), 0):

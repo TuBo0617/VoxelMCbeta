@@ -202,11 +202,16 @@ function emPack(r, list) {
 // an entity texture from etex.js ('entity/horse/horse_white'), made into a GL texture once its image loads
 // (null until then)
 Renderer.prototype.etex = function (path) {
-  const k = '@' + path;
+  // ETF 随机实体贴图：同一次绘制里按当前实体（CEM.ctx.e）挑一个变体路径（无规则时就是原路径）
+  let rp = path;
+  try {
+    if (typeof rpEtfPick === 'function' && window.CEM && CEM.ctx && CEM.ctx.e) rp = rpEtfPick(path, CEM.ctx.e);
+  } catch (e) {}
+  const k = '@' + rp;
   if (this.entityTex[k]) return k;
   if (!this._etexWait) this._etexWait = new Set();
   if (this._etexWait.has(k)) return null;
-  const src = (window.ETEX_OVERRIDE && ETEX_OVERRIDE[path]) || (window.ETEX && ETEX[path]);
+  const src = (window.ETEX_OVERRIDE && (ETEX_OVERRIDE[rp] || ETEX_OVERRIDE[path])) || (window.ETEX && (ETEX[rp] || ETEX[path]));
   if (!src) return null;
   this._etexWait.add(k);
   const im = new Image();

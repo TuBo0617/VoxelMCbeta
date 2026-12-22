@@ -3,6 +3,28 @@
 // ---------------------------------------------------------------------------
 // WebGL2 renderer
 // ---------------------------------------------------------------------------
+// OptiFine sky layer fade factor (fade = [startIn,endIn,startOut,endOut] game ticks; null = all day)
+function rpSkyFade(ticks, f) {
+  if (!f) return 1;
+  const mod = x => ((x % 24000) + 24000) % 24000;
+  const x = mod(ticks - f[0]),
+    inLen = Math.max(1, mod(f[1] - f[0])),
+    hold = mod(f[2] - f[1]),
+    outLen = Math.max(1, mod(f[3] - f[2]));
+  if (x < inLen) return x / inLen;
+  if (x < inLen + hold) return 1;
+  if (x < inLen + hold + outLen) return 1 - (x - inLen - hold) / outLen;
+  return 0;
+}
+// greatest common divisor for animation tick units
+function gcdInt(a, b) {
+  while (b) {
+    const t = a % b;
+    a = b;
+    b = t;
+  }
+  return a || 1;
+}
 const CHUNK_VS = `#version 300 es
 layout(location=0) in vec4 a_pos;
 layout(location=1) in vec2 a_uv;
@@ -10,16 +32,24 @@ layout(location=2) in uvec2 a_tex;
 layout(location=3) in vec4 a_col;
 layout(location=4) in vec2 a_light;
 layout(location=5) in uint a_anim;
-uniform mat4 u_vp; uniform mat4 u_model; uniform int u_sec; // u_sec: compact terrain section (anim in a_pos.w)
+uniform mat4 u_vp; uniform mat4 u_model; uniform int u_sec; // u_sec: compact terrain section
 uniform vec3 u_cam; uniform float u_tick; uniform vec3 u_lightOv; // x>=0: override sky/block
+uniform highp usampler2D u_animMap; // rows of per-tick frame offsets + length in the last column
+uniform highp usampler2D u_animRow; // base layer -> row + 1 (0: not animated)
 out vec2 v_uv; flat out uint v_layer; flat out uint v_overlay; out vec4 v_col; out vec2 v_light; out float v_dist;
 void main(){
   vec4 wp = u_model * vec4(a_pos.xyz,1.0);
   gl_Position = u_vp * wp;
   v_uv = a_uv;
   uint layer = a_tex.x;
-  uint anim = u_sec == 1 ? uint(a_pos.w * 65535.0 + 0.5) : a_anim;
-  if (anim > 0u) layer += uint(floor(u_tick / 2.0)) % anim;
+  uint arow = texelFetch(u_animRow, ivec2(int(layer), 0), 0).r;
+  if (arow > 0u) {
+    int row = int(arow - 1u);
+    uint alen = texelFetch(u_animMap, ivec2(textureSize(u_animMap, 0).x - 2, row), 0).r;
+    uint aunit = texelFetch(u_animMap, ivec2(textureSize(u_animMap, 0).x - 1, row), 0).r;
+    uint at = uint(mod(floor(u_tick / float(max(aunit, 1u))), float(max(alen, 1u))));
+    layer += texelFetch(u_animMap, ivec2(int(at), row), 0).r;
+  }
   v_layer = layer; v_overlay = a_tex.y;
   v_col = a_col;
   v_light = u_lightOv.z > 0.5 ? u_lightOv.xy : a_light;
@@ -122,6 +152,38 @@ void main(){
   float g = pow(max(dot(normalize(vec3(d.x, 0.0, d.z)), sd), 0.0), 3.0) * (1.0 - smoothstep(0.0, 0.5, abs(h - 0.05)));
   c = mix(c, u_sunset.rgb, clamp(g * u_sunset.a, 0.0, 1.0));
   o = vec4(c, 1.0);
+}`;
+const SKYBOX_FS = `#version 300 es
+precision highp float;
+uniform mat4 u_invVP; uniform sampler2D u_tex; uniform float u_fade; uniform float u_rot; uniform vec3 u_axis; uniform int u_mode;
+in vec2 v_p; out vec4 o;
+vec3 rotAxis(vec3 v, vec3 a, float ang) {
+  float c = cos(ang), s = sin(ang);
+  return v * c + cross(a, v) * s + a * dot(a, v) * (1.0 - c);
+}
+void main() {
+  vec4 w = u_invVP * vec4(v_p, 1.0, 1.0);
+  vec3 d = normalize(w.xyz / w.w);
+  if (u_rot != 0.0) d = rotAxis(d, normalize(u_axis), u_rot);
+  vec3 ad = abs(d);
+  vec2 uv; float fi;
+  if (ad.y >= ad.x && ad.y >= ad.z) {
+    uv = d.xz / max(ad.y, 1e-5);
+    fi = d.y >= 0.0 ? 1.0 : 0.0;
+  } else if (ad.x >= ad.z) {
+    uv = d.zy / max(ad.x, 1e-5);
+    fi = d.x >= 0.0 ? 2.0 : 4.0;
+  } else {
+    uv = d.xy / max(ad.z, 1e-5);
+    fi = d.z >= 0.0 ? 3.0 : 5.0;
+  }
+  uv = uv * 0.5 + 0.5;
+  vec2 cell = vec2(mod(fi, 3.0), floor(fi / 3.0));
+  vec4 t = texture(u_tex, (cell + uv) / vec2(3.0, 2.0));
+  if (u_mode == 2) o = vec4(mix(vec3(1.0), t.rgb, u_fade), 1.0);
+  else if (u_mode == 3) o = vec4(t.rgb * u_fade, 1.0);
+  else if (u_mode == 4) o = vec4(t.rgb, 1.0);
+  else o = vec4(t.rgb, t.a * u_fade);
 }`;
 const TEX_VS = `#version 300 es
 layout(location=0) in vec3 a_pos; layout(location=1) in vec2 a_uv;
@@ -449,6 +511,7 @@ class Renderer {
     this.progChunk = compile(gl, CHUNK_VS, CHUNK_FS);
     this.progEnt = compile(gl, ENT_VS, ENT_FS);
     this.progSky = compile(gl, SKY_VS, SKY_FS);
+    this.progSkyBox = compile(gl, SKY_VS, SKYBOX_FS);
     this.progTex = compile(gl, TEX_VS, TEX_FS);
     this.progCol = compile(gl, COL_VS, COL_FS);
     this.proj = M4.create();
@@ -571,6 +634,7 @@ class Renderer {
       });
     }
     this._uploadAtlas(cv, TL);
+    this.setAnimTable(null);
     initAnimTable();
     this.portalLayer = T('end_portal_marker');
 
@@ -673,6 +737,116 @@ class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
     return t;
+  }
+
+  // ---- resource pack image overrides (GUI, HUD, misc, environment) -----------
+  // renderer.images[key] is what both the UI canvas and the GL side read. A pack image replaces it for as long as
+  // the pack is applied; the original stays in _rpBase so removing / reordering packs restores it exactly. Images
+  // larger than the vanilla sprite keep _rpLW/_rpLH (their logical size) so the 2D UI can scale the source rects.
+  rpSetImage(key, img) {
+    if (!this.images) return;
+    if (!this._rpBase) this._rpBase = {};
+    if (!(key in this._rpBase)) this._rpBase[key] = this.images[key] || null;
+    const base = this._rpBase[key],
+      use = img || base;
+    if (!use) return;
+    if (this.images[key] === use) {
+      if (!img) this.rpAfterImage(key, use);
+      return;
+    }
+    if (img && base) {
+      img._rpLW = base.width;
+      img._rpLH = base.height;
+    }
+    this.images[key] = use;
+    this.rpAfterImage(key, use);
+  }
+  rpAfterImage(key, img) {
+    const gl = this.gl;
+    // 2D textures made from images at startup: replace the GL texture in place (or drop it; the UI draws the image)
+    if (this.entityTex && this.entityTex[key]) {
+      const old = this.entityTex[key];
+      this.entityTex[key] = this.tex2D(img, ['rain', 'snowfall', 'end_portal_tex', 'end_sky', 'end_crystal_beam', 'beacon_beam'].includes(key));
+      try {
+        gl.deleteTexture(old);
+      } catch (e) {}
+      this.texEp = -1;
+    }
+    if (key === 'clouds') this.rpClouds(img);
+    if (key === 'grass_color' || key === 'foliage_color') this.rpColormap(key, img);
+  }
+  // Custom OptiFine sky: upload each layer's 3x2 cube atlas as a GL texture (downscale huge images to 2048)
+  async rpSetSky(sky) {
+    const gl = this.gl,
+      old = this._skyLayers || [];
+    if (!sky || !sky.layers || !sky.layers.length) {
+      for (const l of old) try {
+        gl.deleteTexture(l.tex);
+      } catch (e) {}
+      this._skyLayers = [];
+      return;
+    }
+    const out = [];
+    for (const l of sky.layers) {
+      const u8 = sky.files && sky.files[l.src];
+      if (!u8) continue;
+      let im;
+      try {
+        im = await rpLoadImage(u8);
+      } catch (e) {
+        continue;
+      }
+      let src = im;
+      const maxS = Math.max(im.width, im.height);
+      if (maxS > 2048) {
+        const f = 2048 / maxS;
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(im.width * f));
+        cv.height = Math.max(1, Math.round(im.height * f));
+        const cx = cv.getContext('2d');
+        cx.imageSmoothingEnabled = true;
+        cx.drawImage(im, 0, 0, cv.width, cv.height);
+        src = cv;
+      }
+      const tex = this.tex2D(src, false);
+      out.push(Object.assign({}, l, {
+        tex
+      }));
+    }
+    for (const l of old) try {
+      gl.deleteTexture(l.tex);
+    } catch (e) {}
+    this._skyLayers = out;
+  }
+  rpClouds(img) {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const x = c.getContext('2d', {
+        willReadFrequently: true
+      });
+      x.drawImage(img, 0, 0, 256, 256);
+      const d = x.getImageData(0, 0, 256, 256).data;
+      this.cloudMap = new Uint8Array(256 * 256);
+      for (let i = 0; i < 65536; i++) this.cloudMap[i] = d[i * 4 + 3] > 128 ? 1 : 0;
+      this.cloudGL = null;
+      this.cloudKey = '';
+    } catch (e) {}
+  }
+  rpColormap(key, img) {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const x = c.getContext('2d', {
+        willReadFrequently: true
+      });
+      x.drawImage(img, 0, 0, 256, 256);
+      const d = x.getImageData(0, 0, 256, 256).data;
+      if (key === 'grass_color') this.grassMap = d;else this.foliageMap = d;
+      this._cmap = {};
+    } catch (e) {}
   }
 
   // ---- VAO helpers ------------------------------------------------------------
@@ -1659,7 +1833,24 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
   updateLightmap(env, dim) {
     const gl = this.gl,
       tex = this.lightmapTex(),
-      d = this._lmData,
+      d = this._lmData;
+    // 资源包自带「全亮」lightmap 着色器（Fullbright UB 等）：整张光照表涂白，夜里和矿洞里也一样亮
+    if (window.RP_FULLBRIGHT) {
+      if (!this._lmFull) {
+        this._lmFull = true;
+        d.fill(255);
+        gl.activeTexture(gl.TEXTURE8);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, d);
+        gl.activeTexture(gl.TEXTURE0);
+        this._lmIn = null;
+      }
+      return;
+    }
+    if (this._lmFull) {
+      this._lmFull = false;
+      this._lmIn = null;
+    }
       gamma = this.gamma,
       nv = env.nightVision > 0 ? env.nightVision : 0;
     const ambient = dim === 'nether' ? 0.1 : 0,
@@ -1849,6 +2040,10 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, this.entityTex.end_portal_tex);
     }
+    gl.activeTexture(gl.TEXTURE12);
+    gl.bindTexture(gl.TEXTURE_2D, this.animMapTex || null);
+    gl.activeTexture(gl.TEXTURE13);
+    gl.bindTexture(gl.TEXTURE_2D, this.animRowTex || null);
     gl.activeTexture(gl.TEXTURE8);
     gl.bindTexture(gl.TEXTURE_2D, this.lightmapTex());
     gl.activeTexture(gl.TEXTURE0);
@@ -1917,6 +2112,8 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       P.units = true;
       gl.uniform1i(u.u_portalTex, 2);
       if (u.u_lightmap) gl.uniform1i(u.u_lightmap, 8);
+      if (u.u_animMap) gl.uniform1i(u.u_animMap, 12);
+      if (u.u_animRow) gl.uniform1i(u.u_animRow, 13);
     }
     this.ufFrame(P, st, this.vp, env);
     if (st.tick !== env.tick) {
@@ -2033,6 +2230,54 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
     } else {
       gl.bindVertexArray(this.emptyVao);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    // custom sky layers (OptiFine: 3x2 cube atlas, per-layer blend / fade / rotation / weather)
+    if (this._skyLayers && this._skyLayers.length && !fxSun) {
+      const SB = this.progSkyBox,
+        u = SB.u;
+      gl.useProgram(SB.p);
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.BLEND);
+      gl.uniformMatrix4fv(u.u_invVP, false, inv);
+      gl.bindVertexArray(this.emptyVao);
+      gl.activeTexture(gl.TEXTURE0);
+      const wet = env.rain || 0,
+        weather = wet > 0.5 ? (env.thunder ? 'thunder' : 'rain') : wet > 0.02 ? 'rain' : 'clear',
+        tk = ((env.tick % 24000) + 24000) % 24000;
+      for (const l of this._skyLayers) {
+        if (l.weather && l.weather.length && l.weather.indexOf(weather) < 0) continue;
+        const fade = rpSkyFade(tk, l.fade);
+        if (fade <= 0) continue;
+        const mode = l.blend || 'alpha';
+        let mi = 0;
+        if (mode === 'add') {
+          mi = 1;
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+        } else if (mode === 'multiply') {
+          mi = 2;
+          gl.blendFunc(gl.DST_COLOR, gl.ZERO);
+        } else if (mode === 'screen') {
+          mi = 3;
+          gl.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE);
+        } else if (mode === 'replace') {
+          mi = 4;
+          gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        } else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.bindTexture(gl.TEXTURE_2D, l.tex);
+        gl.uniform1i(u.u_tex, 0);
+        gl.uniform1i(u.u_mode, mi);
+        gl.uniform1f(u.u_fade, fade);
+        const ax = l.axis || [0, 0, 1];
+        gl.uniform3f(u.u_axis, ax[0], ax[1], ax[2]);
+        gl.uniform1f(u.u_rot, l.rot === false ? 0 : env.celestial * Math.PI * 2 * (l.speed || 1));
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      gl.disable(gl.BLEND);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(true);
+      gl.enable(gl.CULL_FACE);
     }
     // stars
     if (env.starBright > 0.01) {
@@ -2151,6 +2396,8 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       gl.uniform1i(D.u.u_sec, 1);
       gl.uniform1i(D.u.u_mat, 5);
       gl.uniform1i(D.u.u_tex, 0);
+      gl.uniform1i(D.u.u_animMap, 12);
+      gl.uniform1i(D.u.u_animRow, 13);
       gl.uniform1f(D.u.u_alphaTest, 0.5);
       gl.colorMask(false, false, false, false);
       this.secDraw(D, opq, true, false);
@@ -2968,6 +3215,95 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
     }
     if (t.default !== undefined) return rgb(t.default);
     return null;
+  }
+  // 动画时序表：把每个动画的帧顺序与每帧停留的 tick 数放进两张 R16UI 纹理，顶点着色器按当前 tick 查帧。
+  // custom 来自资源包（tile 基名 -> {frames:[..], time:[..]}）；没有的用 26.4 jar 的原版时序（RP_VANIM）。
+  setAnimTable(custom) {
+    const gl = this.gl,
+      n = this.atlasCount,
+      tiles = ASSETS.tiles,
+      anims = ASSETS.anims || {},
+      van = (typeof window !== 'undefined' && window.RP_VANIM) || {},
+      rows = [],
+      seen = new Map();
+    const push = (layer, f, t) => {
+      if (seen.has(layer) || !(layer >= 0 && layer < n)) return;
+      const fr = Array.isArray(f) && f.length ? f : [0],
+        ta = Array.isArray(t) && t.length ? t : Array(fr.length).fill(2);
+      // 每帧停留的 tick 数取这组动画时长的最大公约数当单位：prismarine 是 22 帧 × 300 tick，按 1 tick
+      // 展开要 6600 列；按 300 tick 一行 22 列就够，着色器里再除以 unit
+      let unit = 0;
+      for (let i = 0; i < fr.length; i++) {
+        const d = Math.max(1, Math.min(60000, Math.round(+ta[i] || 2)));
+        unit = unit ? gcdInt(unit, d) : d;
+      }
+      unit = Math.max(1, unit);
+      const seq = [];
+      for (let i = 0; i < fr.length && seq.length < 1022; i++) {
+        const off = Math.max(0, Math.min(n - 1 - layer, (fr[i] | 0))),
+          d = Math.max(1, Math.min(60000, Math.round(+ta[i] || 2))),
+          reps = Math.max(1, Math.round(d / unit));
+        for (let q = 0; q < reps && seq.length < 1022; q++) seq.push(off);
+      }
+      if (!seq.length) return;
+      seen.set(layer, rows.length);
+      rows.push({
+        base: layer,
+        seq,
+        unit
+      });
+    };
+    for (const k in anims) {
+      const layer = tiles[k];
+      if (layer === undefined) continue;
+      const def = custom && custom[k];
+      if (def) push(layer, def.frames || def.f, def.time || def.t);else if (van[k]) push(layer, van[k].f, van[k].t);else {
+        const c = anims[k] | 0;
+        push(layer, Array.from({
+          length: c
+        }, (_, i) => i), Array(c).fill(2));
+      }
+    }
+    if (custom) for (const k in custom) {
+      if (anims[k] !== undefined) continue;
+      const layer = tiles[k];
+      if (layer === undefined) continue;
+      if (custom[k]) push(layer, custom[k].frames || custom[k].f, custom[k].time || custom[k].t);
+    }
+    let maxLen = 1;
+    for (const r of rows) maxLen = Math.max(maxLen, r.seq.length);
+    const W = maxLen + 2,
+      H = Math.max(1, rows.length),
+      map = new Uint16Array(W * H),
+      rowMap = new Uint16Array(n);
+    for (let r = 0; r < rows.length; r++) {
+      const sq = rows[r].seq;
+      for (let i = 0; i < maxLen; i++) map[r * W + i] = i < sq.length ? sq[i] : sq[sq.length - 1];
+      map[r * W + maxLen] = sq.length;
+      map[r * W + maxLen + 1] = rows[r].unit;
+      rowMap[rows[r].base] = r + 1;
+    }
+    const mk = (old, w, h, data) => {
+      const t = old || gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, w, h, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, data);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+    this.animMapTex = mk(this.animMapTex, W, H, map);
+    this.animRowTex = mk(this.animRowTex, n, 1, rowMap);
+    this._animRows = rows.length;
+    this._animMax = maxLen;
+    this.texEp = -1;
+    return {
+      rows: rows.length,
+      ticks: maxLen
+    };
   }
   // 把一张「每格 TS 像素」的图集画布上传为纹理数组，并更新 tileData / stripCanvas / _spriteAlpha / texArray。
   // TS=16 是随包图集（init）；高分辨率资源包调用 rebuildAtlas 时按自己的像素重建。

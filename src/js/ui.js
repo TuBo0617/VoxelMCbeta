@@ -1,5 +1,27 @@
 'use strict';
 
+// ---- resource pack images in the 2D UI ---------------------------------------
+// A pack may replace a vanilla sprite with a larger (2x / 4x) image. It carries _rpLW/_rpLH (the vanilla logical
+// size) so source rects stay in logical pixels and the destination stays the same CSS/UI size: crisp at any scale.
+function rpImgW(im) {
+  return im && im._rpLW != null ? im._rpLW : im ? im.width : 0;
+}
+function rpImgH(im) {
+  return im && im._rpLH != null ? im._rpLH : im ? im.height : 0;
+}
+function rpDraw(c, im, sx, sy, sw, sh, dx, dy, dw, dh) {
+  if (!im) return;
+  if (im._rpLW != null && im._rpLH != null) {
+    const fx = im.width / im._rpLW,
+      fy = im.height / im._rpLH;
+    sx *= fx;
+    sw *= fx;
+    sy *= fy;
+    sh *= fy;
+  }
+  c.drawImage(im, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
 // ---------------------------------------------------------------------------
 // 2D UI (HUD, inventories, menus) drawn on an overlay canvas in GUI pixels
 // ---------------------------------------------------------------------------
@@ -17,6 +39,11 @@ const Font = {
   emo: null,
   emoImg: null,
   noEmo: false,
+  // 资源包字体：字形重画到 FONT_MC 图集（base 保留原图，换包 / 停用时重画）
+  _packFont: null,
+  _baseImg: null,
+  _baseCv: null,
+  _fontTok: 0,
   init(img) {
     this.img = img;
     const F = window.FONT_MC;
@@ -31,8 +58,9 @@ const Font = {
     if (this.index.has(' ')) this.adv[this.index.get(' ')] = 8; // vanilla space is 4 GUI px
     const im = new Image();
     im.onload = () => {
-      this.atlas = im;
-      this.cache.clear();
+      this._baseImg = im;
+      this._baseCv = null;
+      this._rebuildFont();
     };
     im.src = F.img;
     const E = window.EMOJI;
@@ -56,6 +84,98 @@ const Font = {
     let w = 0;
     for (const c of String(str)) w += this.charW(c);
     return w;
+  },
+  // 资源包启用 / 停用（ResourcePacks.apply 调用）：fd = {json, files:{名字: Uint8Array}} 或 null
+  applyPackFont(fd) {
+    this._packFont = fd || null;
+    if (this._baseImg) this._rebuildFont();
+  },
+  async _rebuildFont() {
+    const F = window.FONT_MC;
+    if (!F || !this._baseImg) return;
+    const tok = ++this._fontTok;
+    if (!this._baseCv) {
+      const bc = document.createElement('canvas');
+      bc.width = this._baseImg.width;
+      bc.height = this._baseImg.height;
+      bc.getContext('2d').drawImage(this._baseImg, 0, 0);
+      this._baseCv = bc;
+    }
+    const fd = this._packFont;
+    if (!fd) {
+      this.atlas = this._baseCv;
+      this.cache.clear();
+      return;
+    }
+    const out = document.createElement('canvas');
+    out.width = this._baseCv.width;
+    out.height = this._baseImg.height;
+    this.atlas = out;
+    // collect providers
+    let providers = fd.files || {};
+    try {
+      let provs = fd.json && Array.isArray(fd.json.providers) ? fd.json.providers.filter(p => p && p.type === 'bitmap') : [];
+      let jobs = [];
+      for (const p of provs) {
+        const nm = String(p.file || '').replace(/^minecraft:/, '').replace(/^font\//, '');
+        const raw = providers[nm];
+        if (!raw || !Array.isArray(p.chars) || !p.chars.length) continue;
+        jobs.push({raw, rows: p.chars});
+      }
+      if (!jobs.length && providers.ascii) {
+        const rows = [];
+        for (let r = 0; r < 16; r++) {
+          let s = '';
+          for (let c = 0; c < 16; c++) s += String.fromCharCode(r * 16 + c);
+          rows.push(s);
+        }
+        jobs.push({raw: providers.ascii, rows});
+      }
+      const imgs = await Promise.all(jobs.map(j => rpLoadImage(j.raw).catch(() => null)));
+      if (tok !== this._fontTok) return;
+      const cx = out.getContext('2d');
+      cx.imageSmoothingEnabled = false;
+      cx.drawImage(this._baseCv, 0, 0);
+      for (let ji = 0; ji < jobs.length; ji++) {
+        const im = imgs[ji];
+        if (!im) continue;
+        const rows = jobs[ji].rows;
+        const cols = rows[0].length;
+        if (!cols) continue;
+        // white alpha mask (the renderer tints the whole string by source-in)
+        const mk = document.createElement('canvas');
+        mk.width = im.width;
+        mk.height = im.height;
+        const mx = mk.getContext('2d');
+        mx.drawImage(im, 0, 0);
+        mx.globalCompositeOperation = 'source-in';
+        mx.fillStyle = '#fff';
+        mx.fillRect(0, 0, mk.width, mk.height);
+        const cw = Math.max(1, Math.floor(im.width / cols)),
+          ch = Math.max(1, Math.floor(im.height / rows.length));
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r];
+          for (let c = 0; c < row.length; c++) {
+            const chr = row[c];
+            if (!chr || chr === '\u0000') continue;
+            const idx = this.index.get(chr);
+            if (idx === undefined) continue;
+            const dx = idx % F.cols * F.cell,
+              dy = Math.floor(idx / F.cols) * F.cell;
+            cx.clearRect(dx, dy, F.cell, F.cell);
+            cx.drawImage(mk, c * cw, r * ch, cw, ch, dx, dy, F.cell, F.cell);
+          }
+        }
+      }
+      this.atlas = out;
+      this.cache.clear();
+    } catch (e) {
+      console.warn('[资源包] 字体图集重建失败', e);
+      if (tok === this._fontTok) {
+        this.atlas = this._baseCv;
+        this.cache.clear();
+      }
+    }
   },
   // the string rendered at atlas scale (16 px tall), tinted
   render(str, color) {
@@ -284,7 +404,10 @@ class UI {
   // ---- primitives ---------------------------------------------------------------
   sprite(name, x, y, w, h, sx = 0, sy = 0, sw, sh) {
     const im = this.img[name];
-    this.ctx.drawImage(im, sx, sy, sw !== null && sw !== void 0 ? sw : w !== null && w !== void 0 ? w : im.width, sh !== null && sh !== void 0 ? sh : h !== null && h !== void 0 ? h : im.height, x, y, w !== null && w !== void 0 ? w : im.width, h !== null && h !== void 0 ? h : im.height);
+    if (!im) return;
+    const lw = rpImgW(im),
+      lh = rpImgH(im);
+    rpDraw(this.ctx, im, sx, sy, sw !== null && sw !== void 0 ? sw : w !== null && w !== void 0 ? w : lw, sh !== null && sh !== void 0 ? sh : h !== null && h !== void 0 ? h : lh, x, y, w !== null && w !== void 0 ? w : lw, h !== null && h !== void 0 ? h : lh);
   }
   // vanilla's purple boss bar (the wither's), made once from the pink one: its pixels are the pink's with red moved to
   // blue and red at 0.52 of it (within 1 of the jar's purple_background / purple_progress); false until it can be made
@@ -316,18 +439,18 @@ class UI {
   nine(name, x, y, w, h, border) {
     const im = this.img[name],
       c = this.ctx,
-      iw = im.width,
-      ih = im.height,
+      iw = rpImgW(im),
+      ih = rpImgH(im),
       b = border;
-    c.drawImage(im, 0, 0, b, b, x, y, b, b);
-    c.drawImage(im, iw - b, 0, b, b, x + w - b, y, b, b);
-    c.drawImage(im, 0, ih - b, b, b, x, y + h - b, b, b);
-    c.drawImage(im, iw - b, ih - b, b, b, x + w - b, y + h - b, b, b);
-    c.drawImage(im, b, 0, iw - 2 * b, b, x + b, y, w - 2 * b, b);
-    c.drawImage(im, b, ih - b, iw - 2 * b, b, x + b, y + h - b, w - 2 * b, b);
-    c.drawImage(im, 0, b, b, ih - 2 * b, x, y + b, b, h - 2 * b);
-    c.drawImage(im, iw - b, b, b, ih - 2 * b, x + w - b, y + b, b, h - 2 * b);
-    c.drawImage(im, b, b, iw - 2 * b, ih - 2 * b, x + b, y + b, w - 2 * b, h - 2 * b);
+    rpDraw(c, im, 0, 0, b, b, x, y, b, b);
+    rpDraw(c, im, iw - b, 0, b, b, x + w - b, y, b, b);
+    rpDraw(c, im, 0, ih - b, b, b, x, y + h - b, b, b);
+    rpDraw(c, im, iw - b, ih - b, b, b, x + w - b, y + h - b, b, b);
+    rpDraw(c, im, b, 0, iw - 2 * b, b, x + b, y, w - 2 * b, b);
+    rpDraw(c, im, b, ih - b, iw - 2 * b, b, x + b, y + h - b, w - 2 * b, b);
+    rpDraw(c, im, 0, b, b, ih - 2 * b, x, y + b, b, h - 2 * b);
+    rpDraw(c, im, iw - b, b, b, ih - 2 * b, x + w - b, y + b, b, h - 2 * b);
+    rpDraw(c, im, b, b, iw - 2 * b, ih - 2 * b, x + b, y + b, w - 2 * b, h - 2 * b);
   }
   drawItem(stack, x, y, opts = {}) {
     if (!stack) return;
@@ -568,7 +691,7 @@ class UI {
     }
     if (b.icon) {
       const im = this.img[b.icon];
-      if (im) c.drawImage(im, Math.floor(b.x + (b.w - im.width) / 2), Math.floor(b.y + (b.h - im.height) / 2));
+      if (im) rpDraw(c, im, 0, 0, rpImgW(im), rpImgH(im), Math.floor(b.x + (b.w - rpImgW(im)) / 2), Math.floor(b.y + (b.h - rpImgH(im)) / 2), rpImgW(im), rpImgH(im));
       return;
     }
     const col = b.enabled === false ? '#A0A0A0' : b.color || '#FFFFFF',
@@ -773,7 +896,7 @@ class UI {
       if (str < 1 && this.img.attack_bg) {
         this.sprite('attack_bg', x, y);
         const w = Math.floor(str * 17);
-        if (w > 0) c.drawImage(this.img.attack_progress, 0, 0, w, 4, x, y, w, 4);
+        if (w > 0) rpDraw(c, this.img.attack_progress, 0, 0, w, 4, x, y, w, 4);
       } else if (g.targetEntity && 20 / g.attackSpeed() > 5 && this.img.attack_full) this.sprite('attack_full', x, y);
       c.globalCompositeOperation = 'source-over';
     }
@@ -799,12 +922,12 @@ class UI {
         this.sprite('jump_bar_bg', hx, xb);
         if (jm.dashCd > 0) this.sprite('jump_bar_cooldown', hx, xb);else {
           const jw = Math.floor(182 * clamp(jm.jumpCharge || 0, 0, 1));
-          if (jw > 0) c.drawImage(this.img.jump_bar_progress, 0, 0, jw, 5, hx, xb, jw, 5);
+          if (jw > 0) rpDraw(c, this.img.jump_bar_progress, 0, 0, jw, 5, hx, xb, jw, 5);
         }
       } else {
         this.sprite('xp_bg', hx, xb);
         const pw = Math.floor(182 * clamp(prog, 0, 1));
-        if (pw > 0) c.drawImage(this.img.xp_fg, 0, 0, pw, 5, hx, xb, pw, 5);
+        if (pw > 0) rpDraw(c, this.img.xp_fg, 0, 0, pw, 5, hx, xb, pw, 5);
       }
       if (lvl > 0) {
         const t = String(lvl),
@@ -958,8 +1081,8 @@ class UI {
       if (b.notch === 10 && this.img.boss_n10_bg) this.sprite('boss_n10_bg', bx, by);
       const pw = Math.ceil(182 * clamp(b.progress, 0, 1));
       if (pw > 0) {
-        c.drawImage(this.img[fg], 0, 0, pw, 5, bx, by, pw, 5);
-        if (b.notch === 10 && this.img.boss_n10_fg) c.drawImage(this.img.boss_n10_fg, 0, 0, pw, 5, bx, by, pw, 5);
+        rpDraw(c, this.img[fg], 0, 0, pw, 5, bx, by, pw, 5);
+        if (b.notch === 10 && this.img.boss_n10_fg) rpDraw(c, this.img.boss_n10_fg, 0, 0, pw, 5, bx, by, pw, 5);
       }
     });
     this.drawChat();
@@ -1386,7 +1509,7 @@ class UI {
     if ((p.frozenT || 0) > 0 && this.img.powder_snow_outline) {
       c.globalAlpha = Math.min(1, p.frozenT / 140);
       c.imageSmoothingEnabled = true;
-      c.drawImage(this.img.powder_snow_outline, 0, 0, W, H);
+      rpDraw(c, this.img.powder_snow_outline, 0, 0, rpImgW(this.img.powder_snow_outline), rpImgH(this.img.powder_snow_outline), 0, 0, W, H);
       c.globalAlpha = 1;
       c.imageSmoothingEnabled = false;
     }
@@ -1656,7 +1779,7 @@ class ContainerScreen {
   drawBase(ui) {
     var _this$titleX;
     ui.dim(0.6);
-    ui.ctx.drawImage(ui.img[this.bg], 0, 0, this.gw, this.gh, this.x, this.y, this.gw, this.gh);
+    rpDraw(ui.ctx, ui.img[this.bg], 0, 0, this.gw, this.gh, this.x, this.y, this.gw, this.gh);
     if (this.title) Font.draw(ui.ctx, this.title, this.x + ((_this$titleX = this.titleX) !== null && _this$titleX !== void 0 ? _this$titleX : 8), this.y + 6, '#404040', false);
   }
   drawSlots(ui) {
@@ -2258,7 +2381,7 @@ class CraftingScreen extends ContainerScreen {
         count: 1
       }, x + 9 + (ids.length > 1 ? 3 * k - 2 : 0), y + 5 + (ids.length > 1 ? 3 * k - 1 : 0)));
     });
-    c.drawImage(ui.img.recipe_book, 1, 1, 147, 166, P.x, P.y, 147, 166);
+    rpDraw(c, ui.img.recipe_book, 1, 1, 147, 166, P.x, P.y, 147, 166);
     // search box (its frame is part of the panel texture)
     this.searchRect = {
       x: P.x + 25,
@@ -2597,8 +2720,8 @@ class ChestScreen extends ContainerScreen {
     const c = ui.ctx,
       im = ui.img.generic_54,
       top = 17 + this.rows * 18;
-    c.drawImage(im, 0, 0, 176, top, this.x, this.y, 176, top);
-    c.drawImage(im, 0, 126, 176, 96, this.x, this.y + top, 176, 96);
+    rpDraw(c, im, 0, 0, 176, top, this.x, this.y, 176, top);
+    rpDraw(c, im, 0, 126, 176, 96, this.x, this.y + top, 176, 96);
     Font.draw(c, this.title, this.x + 8, this.y + 6, '#404040', false);
     Font.draw(c, '物品栏', this.x + 8, this.y + top + 3, '#404040', false);
   }
@@ -2695,11 +2818,11 @@ class FurnaceScreen extends ContainerScreen {
       c = ui.ctx;
     if (be.burn > 0) {
       const f = Math.ceil(be.burn / be.burnMax * 13) + 1;
-      c.drawImage(ui.img.lit_progress, 0, 14 - f, 14, f, this.x + 56, this.y + 36 + 14 - f, 14, f);
+      rpDraw(c, ui.img.lit_progress, 0, 14 - f, 14, f, this.x + 56, this.y + 36 + 14 - f, 14, f);
     }
     if (be.cook > 0) {
       const w = Math.ceil(be.cook / (be.cookMax || 200) * 24);
-      c.drawImage(ui.img.burn_progress, 0, 0, w, 16, this.x + 79, this.y + 34, w, 16);
+      rpDraw(c, ui.img.burn_progress, 0, 0, w, 16, this.x + 79, this.y + 34, w, 16);
     }
     Font.draw(c, '物品栏', this.x + 8, this.y + 73, '#404040', false);
   }
@@ -2977,7 +3100,7 @@ class CreativeScreen extends ContainerScreen {
       const r = this.tabRect(i);
       ui.sprite(this.tabSprite(i, false), r.x, r.y);
     }
-    c.drawImage(ui.img[this.bg], 0, 0, 195, 136, this.x, this.y, 195, 136);
+    rpDraw(c, ui.img[this.bg], 0, 0, 195, 136, this.x, this.y, 195, 136);
     if (sel) {
       const r = this.tabRect(this.tab);
       ui.sprite(this.tabSprite(this.tab, true), r.x, r.y);

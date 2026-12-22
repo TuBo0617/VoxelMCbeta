@@ -497,6 +497,7 @@ layout(location=4) in vec2 a_light;
 layout(location=5) in uint a_anim;
 uniform mat4 u_vp; uniform mat4 u_model; uniform int u_sec;
 uniform vec3 u_cam; uniform float u_tick; uniform vec3 u_lightOv; uniform float u_time; uniform float u_wave;
+uniform highp usampler2D u_animMap; uniform highp usampler2D u_animRow;
 invariant gl_Position; // the depth pre-pass runs this same vertex shader and must land on the same depths
 uniform highp sampler2D u_mat;
 out vec2 v_uv; flat out uint v_layer; flat out uint v_overlay; out vec4 v_col; out vec2 v_light; out float v_dist;
@@ -518,8 +519,14 @@ void main(){
   gl_Position = u_vp * wp;
   v_uv = a_uv;
   uint layer = a_tex.x;
-  uint anim = u_sec == 1 ? uint(a_pos.w * 65535.0 + 0.5) : a_anim;
-  if (anim > 0u) layer += uint(floor(u_tick / 2.0)) % anim;
+  uint arow = texelFetch(u_animRow, ivec2(int(layer), 0), 0).r;
+  if (arow > 0u) {
+    int row = int(arow - 1u);
+    uint alen = texelFetch(u_animMap, ivec2(textureSize(u_animMap, 0).x - 2, row), 0).r;
+    uint aunit = texelFetch(u_animMap, ivec2(textureSize(u_animMap, 0).x - 1, row), 0).r;
+    uint at = uint(mod(floor(u_tick / float(max(aunit, 1u))), float(max(alen, 1u))));
+    layer += texelFetch(u_animMap, ivec2(int(at), row), 0).r;
+  }
   v_layer = layer; v_overlay = a_tex.y;
   v_col = a_col;
   v_light = u_lightOv.z > 0.5 ? u_lightOv.xy : a_light;

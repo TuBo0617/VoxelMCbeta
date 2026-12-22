@@ -559,6 +559,21 @@ Object.assign(Sound, {
     };
     document.head.appendChild(s);
   },
+  // 资源包音效：sounds.json 的事件表与包里的 ogg（RP_SOUND_EVENTS / RP_SOUND_FILES，ResourcePacks.apply 设置）
+  list(event) {
+    const rp = window.RP_SOUND_EVENTS;
+    if (rp && Object.prototype.hasOwnProperty.call(rp, event) && rp[event] && rp[event].length) return rp[event];
+    return (window.SOUNDS && SOUNDS.events && SOUNDS.events[event]) || [];
+  },
+  rpReset() {
+    try {
+      this.buffers.clear();
+      this.pending.clear();
+      this.cacheBytes = 0;
+      this._warmed = new Set();
+      this._predecoding = false;
+    } catch (e) {}
+  },
   cached(name) {
     const b = this.buffers.get(name);
     if (b) {
@@ -655,6 +670,17 @@ Object.assign(Sound, {
     if (have) return Promise.resolve(have);
     if (this.pending.has(name)) return this.pending.get(name);
     if (!window.SOUNDS || !this.ctx) return Promise.resolve(null);
+    const rpFile = window.RP_SOUND_FILES && RP_SOUND_FILES[name];
+    if (rpFile) {
+      const dec = ab => ab && new Promise(res => this.ctx.decodeAudioData(ab, res, () => res(null)));
+      const p = Promise.resolve(rpFile.slice ? rpFile.slice().buffer : rpFile).then(dec).catch(() => null).then(buf => {
+        this.pending.delete(name);
+        if (buf) this.remember(name, buf);
+        return buf;
+      });
+      this.pending.set(name, p);
+      return p;
+    }
     let data;
     const b64 = SOUNDS.files && SOUNDS.files[name];
     if (b64) {
@@ -692,9 +718,10 @@ Object.assign(Sound, {
     if (!this.ctx || !this.packReady || this._predecoding) return;
     this._predecoding = true;
     const names = new Set(this.slow || []);
-    for (const ev in SOUNDS.events) {
+    const evs = Object.assign({}, SOUNDS.events, window.RP_SOUND_EVENTS || {});
+    for (const ev in evs) {
       if (!/^(block\.[a-z_0-9]+\.(step|break|place|hit|fall)|step\.[a-z_0-9]+|dig\.[a-z_0-9]+|random\.[a-z_0-9_]+|ui\.[a-z_0-9_.]+|item\.[a-z_0-9_.]+|entity\.(player|generic)\.[a-z_0-9_.]+|entity\.(zombie|skeleton|creeper|spider|cow|pig|sheep|chicken)\.[a-z_0-9_.]+)$/.test(ev)) continue;
-      for (const s of SOUNDS.events[ev]) names.add(s.name);
+      for (const s of (this.list(ev) || [])) names.add(s.name);
     }
     const list = [...names];
     for (let i = 0; i < list.length; i += 8) await Promise.all(list.slice(i, i + 8).map(n => this.decode(n)));
@@ -702,7 +729,7 @@ Object.assign(Sound, {
   // play a vanilla sound event; returns false when unavailable so callers can fall back
   ev(event, pos, vol = 1, pitch = 1) {
     if (!this.ctx || !this.packReady) return false;
-    const list = SOUNDS.events[event];
+    const list = this.list(event);
     if (!list || !list.length) return false;
     if (this.idle) return true; // (asleep: dropped, not queued - Sound.sleep)
     if (this.onPlay) this.onPlay(event, pos, vol); // (subtitles)
@@ -788,7 +815,9 @@ Object.assign(Sound, {
     const now = performance.now();
     if (now < this.musicNextAt) return;
     const ev = this.biomeMusic(game);
-    const list = SOUNDS.events[ev] || SOUNDS.events['music.game'] || SOUNDS.events['music.creative'];
+    let list = this.list(ev);
+    if (!list.length) list = this.list('music.game');
+    if (!list.length) list = this.list('music.creative');
     if (!list || !list.length) {
       this.musicNextAt = now + 120000; // 这个群系（或整个包）没有曲子，过两分钟再看
       return;
@@ -890,7 +919,7 @@ Sound.loop = function (event) {
       update() {},
       stop() {}
     };
-  const list = window.SOUNDS && SOUNDS.events[event];
+  const list = S.list ? S.list(event) : window.SOUNDS && SOUNDS.events[event];
   if (!S.ctx || !S.packReady || !list || !list.length || S.idle) return h;
   const pick = list[0],
     c = S.ctx,
