@@ -70,7 +70,9 @@ function rsFull(id) {
   let v = RS_FULL[id];
   if (!v) {
     const b = BLOCKS[id];
-    let full = !!SOLIDCUBE[id];
+    // a full-cube block is a full cube even when it isn't opaque: glass, stained glass, leaves, ice ...
+    // (a redstone wire on glass was treated as unsupported and broke off as an item)
+    let full = !!SOLIDCUBE[id] || !!b && b.solid && b.shape === SH_CUBE && !b.slab && !b.stairs && !b.fence;
     if (!full && b && b.solid && !b.slab && !b.stairs && !b.fence && b.shape !== SH_CROSS) {
       try {
         const bx = b.boxes ? b.boxes(0) : null;

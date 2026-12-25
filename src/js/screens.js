@@ -5468,10 +5468,11 @@ const ResourcePacks = {
     return this.packs.find(p => p.id === id) || null;
   },
   addPack(pack) {
-    const old = this.packs.find(p => p.name === pack.name);
-    if (old) {
-      pack.id = old.id;
-      this.packs[this.packs.indexOf(old)] = pack;
+    const old = pack.id ? this.packs.find(p => p.id === pack.id) : null,
+      same = old || this.packs.find(p => p.name === pack.name);
+    if (same) {
+      pack.id = same.id;
+      this.packs[this.packs.indexOf(same)] = pack;
     } else this.packs.push(pack);
     return pack;
   },
@@ -5901,21 +5902,35 @@ class ResourcePacksScreen extends MenuScreen {
       this.midBtns.push(b);
       if (b.enabled) this.hits.push(b);
     });
-    // 页脚
+    // 页脚：下载资源包（Modrinth） + 本地导入 zip / 文件夹 + 完成
+    const fw = this.panelW * 2 + gap,
+      doneW = 54,
+      bw = Math.floor((fw - doneW - 10) / 3);
     const f = [{
       x: this.xL,
       y: this.FY,
-      w: 86,
+      w: bw,
       h: 20,
-      label: '导入资源包…',
+      label: '下载资源包…',
+      style: 'primary',
+      kb: true,
+      onClick: () => {
+        this.game.ui.open(new RpDownloadScreen(this.game, this));
+      }
+    }, {
+      x: this.xL + bw + 4,
+      y: this.FY,
+      w: bw,
+      h: 20,
+      label: '导入 zip…',
       kb: true,
       onClick: () => vuiPickFiles('.zip,application/zip', true, fs => {
         if (fs && fs.length) this.doImport(fs, false);
       })
     }, {
-      x: this.xL + 90,
+      x: this.xL + (bw + 4) * 2,
       y: this.FY,
-      w: 86,
+      w: bw,
       h: 20,
       label: '导入文件夹…',
       kb: true,
@@ -5923,9 +5938,9 @@ class ResourcePacksScreen extends MenuScreen {
         if (fs && fs.length) this.doImport(fs, true);
       }, true)
     }, {
-      x: this.xR + this.panelW - 58,
+      x: this.xL + fw - doneW,
       y: this.FY,
-      w: 58,
+      w: doneW,
       h: 20,
       label: '完成',
       style: 'primary',
@@ -6107,7 +6122,7 @@ class ResourcePacksScreen extends MenuScreen {
     // 空状态
     if (!this.avail.length) {
       Font.center(c, '没有可用的资源包', xL + pw / 2, this.top + 42, '#9aa6b8');
-      const t = vuiWrap('把 zip 拖到这里，或点下方「导入资源包…」/「导入文件夹…」', pw - 20, 3);
+      const t = vuiWrap('把 zip 拖到这里，或点下方「下载资源包…」/「导入 zip…」/「导入文件夹…」', pw - 20, 3);
       for (let i = 0; i < t.length; i++) Font.center(c, t[i], xL + pw / 2, this.top + 58 + i * 11, '#7f8a9c');
     }
     // 滚动条
@@ -6313,6 +6328,695 @@ const VS_PARTICLE_CAP = {
 // ---------------------------------------------------------------------------
 // 选项 → 关于：作者（I_Ice冰冰冰 · deepseek）、可点击的 B站 主页、这个网页版的介绍
 // ---------------------------------------------------------------------------
+// ---- 资源包下载（Modrinth） ----------------------------------------------------------------------------
+// 选项 → 资源包 → 下载资源包…：搜索、分类、排序、每页 20 个，下载后导入进 ResourcePacks 并自动刷新列表。
+const RP_MR_API = 'https://api.modrinth.com/v2';
+const RP_MR_SORTS = [
+  ['relevance', '相关度'],
+  ['downloads', '下载量'],
+  ['follows', '关注量'],
+  ['newest', '最新发布'],
+  ['updated', '最近更新']
+];
+let RP_MR_CATS = null;
+let RP_MR_CATS_P = null;
+const RP_MR_ICONS = new Map(); // url -> {img, ok}
+function rpMrCount(n) {
+  n = Number(n) || 0;
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return String(n);
+}
+class RpDownloadScreen extends MenuScreen {
+  constructor(game, parent) {
+    super(game, '下载资源包');
+    this.parent = parent;
+    this.pauses = game.state === 'play';
+    this.query = '';
+    this.category = '';
+    this.sort = 'relevance';
+    this.page = 1;
+    this.pages = 1;
+    this.total = 0;
+    this.hits = [];
+    this.rows = [];
+    this.buttons = [];
+    this.menuOpen = null;
+    this.menuRect = null;
+    this.menuHits = [];
+    this.cats = null;
+    this.catsErr = null;
+    this.loading = false;
+    this.error = null;
+    this.msg = null;
+    this.busy = null;
+    this.installed = new Set();
+    this.scroll = 0;
+    this.maxScroll = 0;
+    this._seq = 0;
+    this._t = 0;
+    this._started = false;
+    this.icons = RP_MR_ICONS;
+    setTimeout(() => {
+      if (this.game.ui.screen === this) {
+        this.loadCats();
+        if (!this._started) {
+          this._started = true;
+          this.search();
+        }
+      }
+    }, 0);
+  }
+  titleText() {
+    return '下载资源包';
+  }
+  close() {
+    clearTimeout(this._t);
+  }
+  refreshInstalled() {
+    this.installed = new Set();
+    for (const p of ResourcePacks.packs || []) if (p && p.mrId) this.installed.add(p.mrId);
+  }
+  async loadCats() {
+    if (this.cats) return;
+    try {
+      if (!RP_MR_CATS) {
+        if (!RP_MR_CATS_P) RP_MR_CATS_P = fetch(RP_MR_API + '/tag/category').then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        }).then(list => {
+          if (!Array.isArray(list)) return [];
+          const out = [],
+            seen = new Set();
+          for (const c of list) {
+            if (c && c.project_type === 'resourcepack' && c.name && !seen.has(c.name)) {
+              seen.add(c.name);
+              out.push(c.name);
+            }
+          }
+          return out;
+        });
+        RP_MR_CATS = await RP_MR_CATS_P;
+      }
+      this.cats = RP_MR_CATS;
+      this.catsErr = null;
+    } catch (e) {
+      RP_MR_CATS_P = null;
+      this.catsErr = '分类加载失败：' + (e && e.message || e);
+    }
+    if (this.game.ui.screen === this) this.layout();
+  }
+  queueSearch() {
+    clearTimeout(this._t);
+    this._t = setTimeout(() => {
+      if (this.game.ui.screen === this) this.search();
+    }, 420);
+  }
+  async search(keep) {
+    const seq = ++this._seq;
+    this.loading = true;
+    this.error = null;
+    if (!keep) this.scroll = 0;
+    if (this.game.ui.screen === this) this.layout();
+    try {
+      const facets = [['project_type:resourcepack']];
+      if (this.category) facets.push(['categories:' + this.category]);
+      const q = new URLSearchParams({
+        query: this.query.trim(),
+        limit: '20',
+        offset: String((this.page - 1) * 20),
+        index: this.sort,
+        facets: JSON.stringify(facets)
+      });
+      const r = await fetch(RP_MR_API + '/search?' + q.toString());
+      if (!r.ok) throw new Error('Modrinth 返回 HTTP ' + r.status);
+      const d = await r.json();
+      if (seq !== this._seq || this.game.ui.screen !== this) return;
+      this.hits = Array.isArray(d.hits) ? d.hits : [];
+      this.total = Number(d.total_hits) || 0;
+      this.pages = Math.max(1, Math.min(500, Math.ceil(this.total / 20)));
+      if (this.page > this.pages) {
+        this.page = this.pages;
+        this.loading = false;
+        return this.search(keep);
+      }
+      this.refreshInstalled();
+    } catch (e) {
+      if (seq === this._seq && this.game.ui.screen === this) {
+        this.error = '加载失败：' + (e && e.message || e);
+        this.hits = [];
+        this.total = 0;
+        this.pages = 1;
+      }
+      console.warn('[资源包下载] 搜索失败', e);
+    }
+    if (seq === this._seq) {
+      this.loading = false;
+      if (this.game.ui.screen === this) this.layout();
+    }
+  }
+  async download(project) {
+    if (this.busy) return;
+    const title = project.title || project.slug || '资源包';
+    this.msg = null;
+    this.busy = {
+      id: project.project_id,
+      title,
+      stage: '获取版本信息…',
+      pct: 0
+    };
+    this.layout();
+    try {
+      let vr = await fetch(RP_MR_API + '/project/' + encodeURIComponent(project.project_id) + '/version');
+      if (!vr.ok) throw new Error('获取版本失败 HTTP ' + vr.status);
+      const versions = await vr.json();
+      if (!Array.isArray(versions) || !versions.length) throw new Error('没有可用版本');
+      const good = versions.find(v => (v.game_versions || []).includes('26.4.1')) || versions.find(v => (v.game_versions || []).includes('26.4')) || versions[0];
+      const file = (good.files || []).find(f => f.primary) || (good.files || []).find(f => /\.zip$/i.test(f.filename || '')) || (good.files || [])[0];
+      if (!file || !file.url) throw new Error('版本里没有可下载文件');
+      if (file.size && file.size > 64 * 1024 * 1024) throw new Error('文件超过 64 MB，网页版无法导入');
+      this.busy.stage = '下载中…';
+      this.layout();
+      const res = await fetch(file.url);
+      if (!res.ok) throw new Error('下载失败 HTTP ' + res.status);
+      const total = Number(res.headers.get('content-length')) || Number(file.size) || 0;
+      let u8;
+      if (res.body && res.body.getReader) {
+        const reader = res.body.getReader(),
+          chunks = [];
+        let got = 0,
+          last = 0;
+        for (;;) {
+          const step = await reader.read();
+          if (step.done) break;
+          chunks.push(step.value);
+          got += step.value.length;
+          const now = performance.now();
+          if (now - last > 120 && this.game.ui.screen === this) {
+            last = now;
+            this.busy.pct = total ? Math.min(99, Math.round(got / total * 100)) : 0;
+            this.busy.stage = total ? '下载中 ' + Math.round(got / 1048576 * 10) / 10 + ' / ' + Math.round(total / 1048576 * 10) / 10 + ' MB' : '下载中 ' + Math.round(got / 1024) + ' KB';
+            this.layout();
+          }
+        }
+        if (got > 64 * 1024 * 1024) throw new Error('文件超过 64 MB，网页版无法导入');
+        u8 = new Uint8Array(got);
+        let off = 0;
+        for (const c of chunks) {
+          u8.set(c, off);
+          off += c.length;
+        }
+      } else {
+        const ab = await res.arrayBuffer();
+        if (ab.byteLength > 64 * 1024 * 1024) throw new Error('文件超过 64 MB，网页版无法导入');
+        u8 = new Uint8Array(ab);
+      }
+      if (this.game.ui.screen === this) {
+        this.busy.stage = '正在解析资源包…';
+        this.busy.pct = 99;
+        this.layout();
+      }
+      await new Promise(r => setTimeout(r, 0));
+      const fname = file.filename || (project.slug || 'resourcepack') + '.zip';
+      const fileObj = new File([u8], fname, {
+        type: 'application/zip'
+      });
+      const col = await rpCollectFromZip(fileObj);
+      const pk = await rpBuildPack(col);
+      pk.name = title.replace(/\s+/g, ' ').trim().slice(0, 60) || '资源包';
+      if (project.description) pk.desc = String(project.description).replace(/\s+/g, ' ').trim().slice(0, 200);
+      pk.src = 'Modrinth · ' + pk.name;
+      pk.mrId = project.project_id;
+      const old = (ResourcePacks.packs || []).find(p => p && p.mrId === project.project_id);
+      if (old) pk.id = old.id;
+      ResourcePacks.addPack(pk);
+      ResourcePacks.save();
+      this.busy = null;
+      this.msg = {
+        text: '已下载「' + title + '」，已导入资源包列表，回到上一页点「启用」即可应用',
+        color: '#9fe08f'
+      };
+      this.refreshInstalled();
+      // 下载完成后自动刷新列表（保持当前页与滚动位置）
+      await this.search(true);
+    } catch (e) {
+      this.busy = null;
+      this.msg = {
+        text: '下载「' + title + '」失败：' + (e && e.message || e),
+        color: '#ff8a80'
+      };
+      console.warn('[资源包下载] 下载失败', e);
+    } finally {
+      if (this.busy) this.busy = null;
+      if (this.game.ui.screen === this) this.layout();
+    }
+  }
+  layout() {
+    const ui = this.game.ui,
+      W = ui.w,
+      H = ui.h,
+      g = this.game;
+    this.W = W;
+    this.H = H;
+    this.searchBox = {
+      x: 8,
+      y: 19,
+      w: W - 16,
+      h: 16
+    };
+    const halfW = Math.floor((W - 20) / 2);
+    this.catBtn = {
+      x: 8,
+      y: 38,
+      w: halfW,
+      h: 16,
+      label: '分类：' + (this.category || '全部')
+    };
+    this.sortBtn = {
+      x: 12 + halfW,
+      y: 38,
+      w: halfW,
+      h: 16,
+      label: '排序：' + (RP_MR_SORTS.find(s => s[0] === this.sort) || RP_MR_SORTS[0])[1]
+    };
+    this.top = 58;
+    this.footY = H - 24;
+    this.statusY = H - 38;
+    this.bottom = H - 42;
+    const rowH = 36;
+    const visRows = Math.ceil((this.bottom - this.top) / rowH);
+    this.maxScroll = Math.max(0, this.hits.length * rowH - (this.bottom - this.top) + 2);
+    this.scroll = clamp(this.scroll, 0, this.maxScroll);
+    // 搜索框（同一个位置不反复重设，避免丢焦点）
+    const sb = this.searchBox,
+      key = sb.x + ',' + sb.y + ',' + sb.w + ',' + sb.h;
+    if (this._inputKey !== key || ui.input.style.display === 'none' || ui.inputBox == null) {
+      this._inputKey = key;
+      ui.showInput(sb.x + 4, sb.y + 3, sb.w - 8, sb.h - 6, this.query, () => {
+        clearTimeout(this._t);
+        this.page = 1;
+        this.search();
+      }, {
+        onInput: v => {
+          this.query = v;
+          this.page = 1;
+          this.queueSearch();
+        },
+        onEsc: () => this.onEsc(),
+        max: 60,
+        enter: 'search'
+      });
+    }
+    this.rows = [];
+    this.hits_rects = [];
+    const hits = [];
+    // 列表行
+    for (let i = 0; i < this.hits.length; i++) {
+      const y = this.top + i * rowH - this.scroll;
+      const r = {
+        x: 8,
+        y,
+        w: W - 16,
+        h: rowH - 2,
+        hit: this.hits[i]
+      };
+      this.rows.push(r);
+      if (y >= this.top && y + r.h <= this.bottom) {
+        hits.push({
+          x: r.x,
+          y: r.y,
+          w: r.w,
+          h: r.h,
+          row: r,
+          onClick: () => this.download(this.hits[i])
+        });
+      }
+    }
+    // 顶部按钮
+    hits.push({
+      x: this.catBtn.x,
+      y: this.catBtn.y,
+      w: this.catBtn.w,
+      h: this.catBtn.h,
+      onClick: () => {
+        this.menuOpen = this.menuOpen === 'cat' ? null : 'cat';
+        this.layout();
+        if (this.menuOpen === 'cat' && !this.cats && !this.catsErr) this.loadCats();
+      }
+    }, {
+      x: this.sortBtn.x,
+      y: this.sortBtn.y,
+      w: this.sortBtn.w,
+      h: this.sortBtn.h,
+      onClick: () => {
+        this.menuOpen = this.menuOpen === 'sort' ? null : 'sort';
+        this.layout();
+      }
+    });
+    // 页脚
+    const back = {
+      x: 8,
+      y: this.footY,
+      w: 42,
+      h: 18,
+      label: '返回',
+      onClick: () => this.back()
+    };
+    const prev = {
+      x: 54,
+      y: this.footY,
+      w: 54,
+      h: 18,
+      label: '上一页',
+      enabled: this.page > 1 && !this.loading,
+      onClick: () => this.goPage(this.page - 1)
+    };
+    const next = {
+      x: W - 62,
+      y: this.footY,
+      w: 54,
+      h: 18,
+      label: '下一页',
+      enabled: this.page < this.pages && !this.loading,
+      onClick: () => this.goPage(this.page + 1)
+    };
+    this.foot = {
+      back,
+      prev,
+      next
+    };
+    for (const b of [back, prev, next]) if (b.enabled !== false) hits.push(b);
+    this.hitsRects = hits;
+    // 下拉框
+    this.menuHits = [];
+    this.menuRect = null;
+    if (this.menuOpen === 'sort') {
+      const x = this.sortBtn.x,
+        y = this.sortBtn.y + this.sortBtn.h + 2,
+        w = this.sortBtn.w;
+      const rows = RP_MR_SORTS.map(([val, label]) => ({
+        val,
+        label
+      }));
+      this.menuRect = {
+        x,
+        y,
+        w,
+        h: rows.length * 17 + 4
+      };
+      rows.forEach((it, i) => {
+        const ry = y + 2 + i * 17;
+        this.menuHits.push({
+          x,
+          y: ry,
+          w,
+          h: 17,
+          label: it.label,
+          cur: it.val === this.sort,
+          onClick: () => {
+            if (this.sort !== it.val) {
+              this.sort = it.val;
+              this.page = 1;
+              this.menuOpen = null;
+              this.search();
+            } else this.menuOpen = null;
+            this.layout();
+          }
+        });
+      });
+    } else if (this.menuOpen === 'cat') {
+      const x = 8,
+        y = this.top,
+        w = W - 16,
+        h = this.bottom - this.top;
+      this.menuRect = {
+        x,
+        y,
+        w,
+        h
+      };
+      const list = [''].concat(this.cats || []);
+      const cols = W >= 400 ? 3 : 2,
+        gap = 4,
+        cw = Math.floor((w - 8 - gap * (cols - 1)) / cols),
+        ch = 18;
+      const rowsN = Math.ceil(list.length / cols);
+      const contentH = rowsN * ch + 6;
+      this.menuMax = Math.max(0, contentH - h + 4);
+      this.menuScroll = clamp(this.menuScroll || 0, 0, this.menuMax);
+      list.forEach((name, i) => {
+        const col = i % cols,
+          row = Math.floor(i / cols);
+        const rx = x + 4 + col * (cw + gap),
+          ry = y + 3 + row * ch - this.menuScroll;
+        this.menuHits.push({
+          x: rx,
+          y: ry,
+          w: cw,
+          h: ch - 2,
+          clip: {
+            x,
+            y,
+            w,
+            h
+          },
+          label: name || '全部分类',
+          cur: name === this.category,
+          onClick: () => {
+            this.category = name;
+            this.page = 1;
+            this.menuOpen = null;
+            this.search();
+          }
+        });
+      });
+      if (!this.cats && !this.catsErr) this.loadCats();
+    }
+  }
+  goPage(p) {
+    p = clamp(p, 1, this.pages);
+    if (p === this.page || this.loading) return;
+    this.page = p;
+    this.scroll = 0;
+    this.search();
+  }
+  back() {
+    clearTimeout(this._t);
+    this.game.ui.open(this.parent);
+  }
+  onEsc() {
+    if (this.menuOpen) {
+      this.menuOpen = null;
+      this.layout();
+      return;
+    }
+    this.back();
+  }
+  mouseDown(ui, mx, my, b) {
+    if (b !== 0) return;
+    if (this.menuOpen) {
+      for (const h of this.menuHits) {
+        if (h.clip && (mx < h.clip.x || my < h.clip.y || mx >= h.clip.x + h.clip.w || my >= h.clip.y + h.clip.h)) continue;
+        if (mx >= h.x && my >= h.y && mx < h.x + h.w && my < h.y + h.h) {
+          Sound.init();
+          Sound.click();
+          h.onClick();
+          return;
+        }
+      }
+      const r = this.menuRect;
+      if (r && mx >= r.x && my >= r.y && mx < r.x + r.w && my < r.y + r.h) return;
+      this.menuOpen = null;
+      this.layout();
+    }
+    for (const h of this.hitsRects || []) {
+      if (h.enabled === false) continue;
+      if (mx >= h.x && my >= h.y && mx < h.x + h.w && my < h.y + h.h) {
+        Sound.init();
+        Sound.click();
+        h.onClick();
+        return;
+      }
+    }
+  }
+  wheel(ui, dy) {
+    const d = Math.sign(dy) * 28;
+    if (this.menuOpen) {
+      this.menuScroll = clamp((this.menuScroll || 0) + d, 0, this.menuMax || 0);
+      this.layout();
+      return;
+    }
+    this.scroll = clamp(this.scroll + d, 0, this.maxScroll || 0);
+    this.layout();
+  }
+  scrollPx(d) {
+    if (this.menuOpen) {
+      this.menuScroll = clamp((this.menuScroll || 0) - d, 0, this.menuMax || 0);
+      this.layout();
+      return;
+    }
+    this.scroll = clamp(this.scroll - d, 0, this.maxScroll || 0);
+    this.layout();
+  }
+  iconFor(url) {
+    if (!url) return null;
+    let rec = this.icons.get(url);
+    if (!rec) {
+      const img = new Image();
+      rec = {
+        img,
+        ok: false
+      };
+      rec.p = null;
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        rec.ok = true;
+      };
+      img.onerror = () => {
+        rec.ok = false;
+      };
+      img.src = url;
+      this.icons.set(url, rec);
+    }
+    return rec.ok ? rec.img : null;
+  }
+  draw(ui) {
+    const c = ui.ctx,
+      W = this.W,
+      H = this.H,
+      g = this.game;
+    ui.menuBackground();
+    c.fillStyle = 'rgba(6,9,14,0.68)';
+    c.fillRect(0, 0, W, H);
+    Font.center(c, '下载资源包', W / 2, 5, '#FFFFFF');
+    // 搜索框
+    const sb = this.searchBox;
+    ui.nine('text_field_hl', sb.x, sb.y, sb.w, sb.h, 1);
+    if (!ui.input.value) Font.draw(c, '搜索 Modrinth 资源包…', sb.x + 4, sb.y + 4, '#808080');
+    // 分类 / 排序
+    vuiDrawBtn(c, Object.assign({}, this.catBtn, {
+      style: 'ghost'
+    }), ui.hit(this.catBtn));
+    vuiDrawBtn(c, Object.assign({}, this.sortBtn, {
+      style: 'ghost'
+    }), ui.hit(this.sortBtn));
+    // 列表背景
+    ui.dim(0);
+    c.fillStyle = 'rgba(8,11,16,0.55)';
+    c.fillRect(8, this.top, W - 16, this.bottom - this.top);
+    c.strokeStyle = '#3a414e';
+    c.lineWidth = 1;
+    c.strokeRect(8.5, this.top + 0.5, W - 17, this.bottom - this.top - 1);
+    c.save();
+    c.beginPath();
+    c.rect(8, this.top, W - 16, this.bottom - this.top);
+    c.clip();
+    if (this.error) {
+      const ls = vuiWrap(this.error, W - 34, 3);
+      for (let i = 0; i < ls.length; i++) Font.center(c, ls[i], W / 2, this.top + 20 + i * 11, '#ff8a80');
+    } else if (!this.hits.length && this.loading) {
+      Font.center(c, this.query.trim() ? '正在搜索…' : '正在加载资源包列表…', W / 2, this.top + 22, '#9fb2d0');
+    } else if (!this.hits.length) {
+      Font.center(c, '没有找到资源包', W / 2, this.top + 22, '#9aa6b8');
+    }
+    const t = this.busy && this.busy.id;
+    for (const r of this.rows) {
+      if (r.y + r.h < this.top || r.y > this.bottom) continue;
+      const h = r.hit,
+        hover = ui.mouse.x >= r.x && ui.mouse.x < r.x + r.w && ui.mouse.y >= r.y && ui.mouse.y < r.y + r.h;
+      if (hover) vuiBox(c, r.x, r.y, r.w, r.h, 3, 'rgba(255,255,255,0.075)', 'rgba(255,255,255,0.1)', 1);else {
+        c.fillStyle = 'rgba(255,255,255,0.018)';
+        c.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      }
+      const ix = r.x + 5,
+        iy = r.y + 3,
+        isz = 28;
+      const im = this.iconFor(h.icon_url);
+      if (im) {
+        c.imageSmoothingEnabled = true;
+        c.imageSmoothingQuality = 'medium';
+        c.drawImage(im, ix, iy, isz, isz);
+        c.imageSmoothingEnabled = false;
+      } else {
+        vuiBox(c, ix, iy, isz, isz, 3, 'rgba(30,36,48,0.9)', '#3a414e', 1);
+        Font.center(c, (h.title || '?').trim().charAt(0).toUpperCase(), ix + isz / 2, iy + 9, '#8fa0bc');
+      }
+      const tx = ix + isz + 6,
+        tw = r.w - (tx - r.x) - 8;
+      const isBusy = t && t === h.project_id;
+      let badge = '';
+      if (isBusy) badge = this.busy.pct ? this.busy.pct + '%' : '…';else if (this.installed.has(h.project_id)) badge = '已下载';
+      const bw = badge ? Font.width(badge) + 8 : 0;
+      Font.draw(c, vuiFit(h.title || h.slug || '未命名', tw - bw), tx, r.y + 3, '#FFFFFF');
+      if (badge) Font.draw(c, badge, r.x + r.w - 6 - Font.width(badge), r.y + 3, isBusy ? '#ffd479' : '#9fe08f');
+      Font.draw(c, vuiFit('作者：' + (h.author || '未知') + '  ·  下载量：' + rpMrCount(h.downloads), tw), tx, r.y + 14, '#9fb2d0');
+      Font.draw(c, vuiFit(h.description || '', tw), tx, r.y + 25, '#A9B4C4');
+      if (isBusy && this.busy.stage) {
+        c.fillStyle = 'rgba(6,9,14,0.55)';
+        c.fillRect(tx, r.y + 20, Math.min(tw, 150), 14);
+        Font.draw(c, vuiFit(this.busy.stage, tw), tx, r.y + 24, '#ffd479');
+      }
+    }
+    c.restore();
+    // 滚动条
+    if (this.maxScroll > 0) {
+      const bh = this.bottom - this.top - 2,
+        th = Math.max(14, Math.round(bh * bh / (bh + this.maxScroll)));
+      c.fillStyle = 'rgba(255,255,255,0.06)';
+      c.fillRect(W - 12, this.top + 1, 2, bh);
+      c.fillStyle = 'rgba(160,185,230,0.55)';
+      c.fillRect(W - 12, this.top + 1 + Math.round((bh - th) * this.scroll / this.maxScroll), 2, th);
+    }
+    // 状态行
+    let note = this.msg;
+    if (this.busy) note = {
+      text: '正在处理「' + this.busy.title + '」：' + this.busy.stage,
+      color: '#ffd479'
+    };
+    if (note) {
+      Font.center(c, vuiFit(note.text, W - 12), W / 2, this.statusY, note.color || '#9aa6b8');
+    } else {
+      Font.center(c, '来源：Modrinth · 点击资源包即可下载并导入', W / 2, this.statusY, '#7f8a9c');
+    }
+    // 翻页栏
+    for (const b of [this.foot.back, this.foot.prev, this.foot.next]) vuiDrawBtn(c, b, ui.hit(b));
+    Font.center(c, '第 ' + this.page + ' / ' + this.pages + ' 页', W / 2, this.footY + 5, '#FFFFFF');
+    // 下拉弹层
+    if (this.menuOpen && this.menuRect) {
+      const r = this.menuRect;
+      if (this.menuOpen === 'cat') {
+        c.fillStyle = 'rgba(0,0,0,0.35)';
+        c.fillRect(0, 0, W, H);
+      }
+      vuiBox(c, r.x, r.y, r.w, r.h, 4, 'rgba(12,16,24,0.97)', '#5c6578', 1);
+      c.save();
+      c.beginPath();
+      c.rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      c.clip();
+      if (this.menuOpen === 'cat') {
+        if (!this.cats && !this.catsErr) Font.center(c, '正在加载分类…', r.x + r.w / 2, r.y + 12, '#9fb2d0');
+        if (this.catsErr) Font.center(c, vuiFit(this.catsErr, r.w - 12), r.x + r.w / 2, r.y + 12, '#ff8a80');
+      }
+      for (const h of this.menuHits) {
+        const hover = ui.mouse.x >= h.x && ui.mouse.x < h.x + h.w && ui.mouse.y >= h.y && ui.mouse.y < h.y + h.h;
+        if (h.cur) vuiBox(c, h.x, h.y, h.w, h.h, 3, 'rgba(70,120,220,0.38)', 'rgba(120,170,255,0.65)', 1);else if (hover) vuiBox(c, h.x, h.y, h.w, h.h, 3, 'rgba(255,255,255,0.09)', 'rgba(255,255,255,0.12)', 1);
+        Font.center(c, vuiFit(h.label, h.w - 8), h.x + h.w / 2, h.y + Math.floor((h.h - 8) / 2), h.cur ? '#FFFFFF' : '#DDE4EF');
+      }
+      c.restore();
+      if (this.menuOpen === 'cat' && this.menuMax > 0) {
+        const bh = r.h - 4,
+          th = Math.max(14, Math.round(bh * bh / (bh + this.menuMax)));
+        c.fillStyle = 'rgba(255,255,255,0.06)';
+        c.fillRect(r.x + r.w - 5, r.y + 2, 2, bh);
+        c.fillStyle = 'rgba(160,185,230,0.55)';
+        c.fillRect(r.x + r.w - 5, r.y + 2 + Math.round((bh - th) * (this.menuScroll || 0) / this.menuMax), 2, th);
+      }
+    }
+  }
+}
+
+
+
 class AboutScreen extends MenuScreen {
   constructor(game, parent) {
     super(game, '关于');

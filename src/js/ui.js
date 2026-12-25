@@ -2229,7 +2229,8 @@ class CraftingScreen extends ContainerScreen {
       k = it.key;
     if (it.tool || it.armor || ['bow', 'arrow', 'shears', 'flint_and_steel', 'fishing_rod'].includes(k)) return 1;
     if (['tnt', 'note_block', 'oak_door', 'oak_trapdoor', 'redstone_block'].includes(k)) return 4;
-    if (it.block !== undefined && !['crafting_table', 'furnace', 'chest', 'torch', 'ladder', 'jack_o_lantern', 'bookshelf', 'end_crystal'].includes(k) && !BLOCKS[it.block].bed) return 2;
+    const blk = it.block !== undefined ? BLOCKS[it.block] : BLOCKS[it.id] && BLOCKS[it.id].key === k ? BLOCKS[it.id] : null;
+    if (blk && !['crafting_table', 'furnace', 'chest', 'torch', 'ladder', 'jack_o_lantern', 'bookshelf', 'end_crystal'].includes(k) && !blk.bed) return 2;
     return 3;
   }
   bookRecipes() {

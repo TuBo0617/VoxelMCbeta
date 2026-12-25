@@ -1851,7 +1851,7 @@ void main(){ vec2 v_uv = vec2(0.53, 0.53); o = texture(u_tex, vec3(v_uv, float(u
       this._lmFull = false;
       this._lmIn = null;
     }
-      gamma = this.gamma,
+    const gamma = this.gamma,
       nv = env.nightVision > 0 ? env.nightVision : 0;
     const ambient = dim === 'nether' ? 0.1 : 0,
       forceBright = dim === 'end';

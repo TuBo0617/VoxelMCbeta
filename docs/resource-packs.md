@@ -36,7 +36,7 @@
 | 未支持 | 说明 / 样本 |
 | --- | --- |
 | `blockstates/**.json` 与 `models/block/**`、`models/item/**` 的几何 / 变体 | 网页版方块的几何形状由代码定义，不能直接套用原版 JSON 模型；例如 Fast Better Grass（改草方块模型）、Low Shield（改盾牌模型）无法生效 |
-| `.properties` 随机方块纹理 / CTM 连接纹理 | `optifine/random/block` 的变体纹理名通常是新的图集层，当前图集只有固定 2793 层；连接纹理需要方块面级邻居匹配，未实现 |
+| `.properties` 随机方块纹理 / CTM 连接纹理 | `optifine/random/block` 的变体纹理名通常是新的图集层，当前图集只有固定 2796 层；连接纹理需要方块面级邻居匹配，未实现 |
 | 语言包 `lang/*.json` | 网页版界面文本为硬编码中文，没有原版语言键系统；语言包（如 PT-BR、Enchantment Descriptions）无法翻译界面 |
 | 其它非 minecraft 命名空间 / 模组内容 | 如 Xaero 的小地图图标等模组内容、`waystones`、`legendarytooltips`、AE2 等模组命名空间不参与；Even Better Enchants 的附魔图标属于模组 / 附加功能，不映射 |
 | 多数光影包 | 只识别 `lightmap.fsh` 的全亮写法；完整 OptiFine/IRIS GLSL 着色器不能直接放进 WebGL2 渲染管线 |
@@ -61,3 +61,24 @@
 - `src/js/shaders.js`：光影顶点着色器的动画查表
 - `src/js/rp_imgmap.js`（新增）：528 个 GUI / 环境图键映射 + 原版动画时序表
 - `tools/rebuild_from_release.py`：把无分段标记的 `rp_imgmap.js` 内联到整页开头
+
+
+## Modrinth 资源包下载
+
+选项 → 资源包 → 「下载资源包…」打开下载页（`RpDownloadScreen`）：
+
+- 数据来自 Modrinth 公开 API（`https://api.modrinth.com/v2`，无需密钥）：`/search` 限定 `project_type:resourcepack`，每页 20 条；
+  `/tag/category` 取 `project_type=resourcepack` 的分类（29 个，有就用上）；排序支持相关度 / 下载量 / 关注量 / 最新发布 / 最近更新。
+- 每行显示图标、标题、作者、下载量和简介；顶部搜索框输入后 420ms 防抖自动搜索，Enter 立即搜索；底部固定「上一页 / 第 x / y 页 / 下一页」，
+  列表支持滚轮与触屏拖动；下拉层支持滚轮。
+- 点一行即下载该项目版本（优先选支持 26.4.1 / 26.4 的版本，否则取最新），带进度提示；下载完成后交给 `rpCollectFromZip` →
+  `rpBuildPack` 导入进 `ResourcePacks` 并保存，自动刷新列表并把该项目标为「已下载」（`ResourcePacks.packs[].mrId` 记录项目 ID，
+  同一项目重复下载覆盖旧包；超 64MB 拒绝导入）。
+- 加载中 / 分类加载失败 / 下载失败均在状态行提示，不影响已有资源包。
+
+同版本修复：
+
+- `render.js` 全亮光照分支修正 `gamma` / `nv` 声明（此前 `Can't find variable: gamma` 导致渲染每帧抛错，画面退回主菜单背景、物品栏不刷新）。
+- 白杨木门补齐官方物品图标 `i_poplar_door` / `i_poplar_sign` / `i_poplar_hanging_sign`（`assets.js`，图集层 2793–2795），
+  配方书按建筑方块分类可找到白杨木门。
+- 红石线支撑判定补充「不透明但满方块」的方块（玻璃、染色玻璃、树叶、冰等）：玻璃上可正常放红石线，玻璃方块本身的属性未改。
