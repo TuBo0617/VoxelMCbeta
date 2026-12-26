@@ -790,7 +790,7 @@ const CEM = {
       }
       if (name === null) continue;
       used.add(name);
-      plan.push({ ent, name });
+      plan.push({ ent, name, alias: ent0.part });
     }
     if (!plan.length) return false;
     // 被替换的部件：保留自身与祖先链/子树链（清掉旧几何），其余原版子树整棵剪掉
@@ -809,10 +809,31 @@ const CEM = {
       for (let i = meshed.length - 1; i >= 0; i--) if (meshed[i][0] === nd) meshed.splice(i, 1);
       nd.kids = nd.kids.filter(kid => keep.has(kid));
     }
+    // 动画通道表：原版部件优先（EMF 的 allPartsByHierarchicalId 里原版部件占住名字，自定义节点 id 只有在
+    // 原版没有同名部件时才会被 <id>.rx/tx... 命中；否则如 Fresh Animations 的 body.ty/leg1.ty 会落到自定义
+    // 子节点上，和原版父节点的位置/旋转叠加，身体竖起、四肢错位）。
     const nodes = new Map(),
       anims = [];
+    const canonical = new Map();
+    nodes.set('root', m.root);
+    canonical.set('root', m.root);
+    for (const [nm, nd] of vanilla) {
+      nodes.set(nm, nd);
+      canonical.set(nm, nd);
+    }
+    // jem 里的 part 别名（leg1..4、back_left_leg…）也指向替换后的原版部件
+    for (const { name, alias } of plan) {
+      const v = name === '' ? m.root : vanilla.get(name);
+      if (v && alias && !nodes.has(alias)) {
+        nodes.set(alias, v);
+        canonical.set(alias, v);
+      }
+    }
     const reg = n => {
-      if (n.name && !nodes.has(n.name)) nodes.set(n.name, n);
+      if (n.name && !nodes.has(n.name)) {
+        nodes.set(n.name, n);
+        canonical.set(n.name, n);
+      }
     };
     const tw0 = (Array.isArray(d.textureSize) && d.textureSize[0]) || 64,
       th0 = (Array.isArray(d.textureSize) && d.textureSize[1]) || tw0;
@@ -821,9 +842,7 @@ const CEM = {
       if (Array.isArray(ent.animations)) for (const a of ent.animations) if (a && typeof a === 'object') anims.push(a);
       (name === '' ? m.root : vanilla.get(name)).kids.push(cn);
     }
-    // 原版未被自定义的部件也进动画通道表（表达式可引用）
-    for (const [nm, nd] of vanilla) if (!nodes.has(nm)) nodes.set(nm, nd);
-    m.cem = { anims, nodes, mstate: {}, lastFid: -1 };
+    m.cem = { anims, nodes, canonical, mstate: {}, lastFid: -1 };
     return true;
   },
   // 农场动物（drawFarmMob）与幼年人形（drawBabyHumanoid）在 mobitems.js 的 drawMob 包装里被直接短路，
@@ -846,13 +865,65 @@ const CEM = {
     }
   },
   // ---- 表达式 ----
+  // 把 JPM 的 if(cond, then, else...) 函数式表达式改成 JS 条件表达式。
+  // JPM 的 if 支持多个“条件,值”分支，最后一项是兜底值；不能用只认 3 个参数的正则。
+  rewriteIf(src) {
+    let s = String(src), out = '', i = 0;
+    while (i < s.length) {
+      const m = /\bifb?\s*\(/i.exec(s.slice(i));
+      if (!m) { out += s.slice(i); break; }
+      const at = i + m.index;
+      out += s.slice(i, at);
+      let p = at + m[0].length, depth = 1, quote = null, esc = false, parts = [], start = p;
+      for (; p < s.length; p++) {
+        const c = s[p];
+        if (quote) {
+          if (esc) esc = false;
+          else if (c === '\\') esc = true;
+          else if (c === quote) quote = null;
+          continue;
+        }
+        if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if (c === ')' || c === ']' || c === '}') {
+          if (c === ')' && depth === 1) {
+            parts.push(s.slice(start, p).trim());
+            break;
+          }
+          depth--;
+        } else if (c === ',' && depth === 1) {
+          parts.push(s.slice(start, p).trim());
+          start = p + 1;
+        }
+      }
+      if (parts.length < 2 || p >= s.length) {
+        out += s.slice(at, p < s.length ? p + 1 : s.length);
+        i = p < s.length ? p + 1 : s.length;
+        continue;
+      }
+      let expr = this.rewriteIf(parts[parts.length - 1]);
+      for (let q = parts.length - 2; q >= 0; q -= 2) {
+        const yes = this.rewriteIf(parts[q]);
+        if (q === 0) {
+          expr = '(' + yes + ' ? ' + expr + ' : 0)';
+        } else {
+          const cond = this.rewriteIf(parts[q - 1]);
+          expr = '(' + cond + ' ? ' + yes + ' : ' + expr + ')';
+        }
+      }
+      out += expr;
+      i = p + 1;
+    }
+    return out;
+  },
   compile(src) {
     const cc = this._cc || (this._cc = new Map());
     if (cc.has(src)) return cc.get(src);
-    const js = String(src)
+    let js = this.rewriteIf(String(src))
       .replace(/\bvar\s*\.\s*([A-Za-z0-9_]+)/g, '__v.$1')
       .replace(/\bvarb\s*\.\s*([A-Za-z0-9_]+)/g, '__vb.$1')
-      .replace(/\bifb?\s*\(/g, '__if(')
+      // JPM 变量名以数字开头（如 varb.21_2_plus）不能直接变成 JS 成员名；改成安全标识符。
+      .replace(/(__v|__vb)\.(\d[A-Za-z0-9_]*)/g, (_, obj, n) => obj + '.__j' + n)
       .replace(/\bin\s*\(/g, '__in(')
       .replace(/\bbetween\s*\(/g, '__between(')
       .replace(/\bequals\s*\(/g, '__equals(')
@@ -865,6 +936,8 @@ const CEM = {
       .replace(/\bsignum\s*\(/g, '__signum(')
       .replace(/\bfrac\s*\(/g, '__frac(')
       .replace(/\bfmod\s*\(/g, '__fmod(');
+    // `var` 是 JPM 的变量前缀，但替换后的 `__v.x` 里仍会留下正则边界，先统一成合法成员访问。
+    js = js.replace(/\b__v\./g, '__v.').replace(/\b__vb\./g, '__vb.');
     let fn;
     try {
       fn = new Function('__s', 'with(__s){ return (' + js + '); }');
@@ -1002,21 +1075,26 @@ const CEM = {
     s.is_tamed = !!e.tamed;
     s.is_wet = !!(e.inWater || e.wet);
     // 模型节点通道：先把原版动画算完后的当前姿态读出来
-    const ms = st.mstate;
+    const ms = st.mstate,
+      seen = new Map();
     for (const [id, nd] of st.nodes) {
-      let o = ms[id];
-      if (!o) o = ms[id] = {};
-      o.rx = nd.xRot || 0;
-      o.ry = nd.yRot || 0;
-      o.rz = nd.zRot || 0;
-      o.tx = nd.x;
-      o.ty = nd.y;
-      o.tz = nd.z;
-      o.sx = nd.xScale == null ? 1 : nd.xScale;
-      o.sy = nd.yScale == null ? 1 : nd.yScale;
-      o.sz = nd.zScale == null ? 1 : nd.zScale;
-      o.visible = nd.visible !== false;
-      o.visible_boxes = nd.visible !== false && !nd.skipDraw;
+      // 多个别名（leg1 / right_hind_leg 等）指向同一个原版部件：共享同一份状态，避免互相覆盖。
+      let o = seen.get(nd);
+      if (!o) {
+        o = ms[id] || (ms[id] = {});
+        o.rx = nd.xRot || 0;
+        o.ry = nd.yRot || 0;
+        o.rz = nd.zRot || 0;
+        o.tx = nd.x;
+        o.ty = nd.y;
+        o.tz = nd.z;
+        o.sx = nd.xScale == null ? 1 : nd.xScale;
+        o.sy = nd.yScale == null ? 1 : nd.yScale;
+        o.sz = nd.zScale == null ? 1 : nd.zScale;
+        o.visible = nd.visible !== false;
+        o.visible_boxes = nd.visible !== false && !nd.skipDraw;
+        seen.set(nd, o);
+      }
       s[id] = o;
     }
     return s;
@@ -1054,10 +1132,10 @@ const CEM = {
       }
     }
     // 写回节点（下一次 EM.reset 会重置，但本帧绘制要用）
-    for (const id in st.mstate) {
-      const nd = st.nodes.get(id);
-      if (!nd) continue;
+    for (const [id, nd] of st.nodes) {
+      if (!nd || (st.canonical && st.canonical.get(id) !== nd)) continue;
       const o = st.mstate[id];
+      if (!o) continue;
       nd.xRot = o.rx;
       nd.yRot = o.ry;
       nd.zRot = o.rz;

@@ -167,17 +167,36 @@ void main() {
   if (u_rot != 0.0) d = rotAxis(d, normalize(u_axis), u_rot);
   vec3 ad = abs(d);
   vec2 uv; float fi;
+  // OptiFine 3x2 布局：上排 下/上/南，下排 西/北/东（面 0..5）
+  // 侧面上边缘对齐 +Y，u 沿水平方向与相邻面接缝连续
   if (ad.y >= ad.x && ad.y >= ad.z) {
-    uv = d.xz / max(ad.y, 1e-5);
-    fi = d.y >= 0.0 ? 1.0 : 0.0;
+    float inv = 1.0 / max(ad.y, 1e-5);
+    if (d.y >= 0.0) {
+      uv = vec2(0.5 + 0.5 * d.x * inv, 0.5 - 0.5 * d.z * inv);
+      fi = 1.0;
+    } else {
+      uv = vec2(0.5 + 0.5 * d.x * inv, 0.5 + 0.5 * d.z * inv);
+      fi = 0.0;
+    }
   } else if (ad.x >= ad.z) {
-    uv = d.zy / max(ad.x, 1e-5);
-    fi = d.x >= 0.0 ? 2.0 : 4.0;
+    float inv = 1.0 / max(ad.x, 1e-5);
+    if (d.x >= 0.0) {
+      uv = vec2(0.5 + 0.5 * d.z * inv, 0.5 - 0.5 * d.y * inv);
+      fi = 5.0;
+    } else {
+      uv = vec2(0.5 - 0.5 * d.z * inv, 0.5 - 0.5 * d.y * inv);
+      fi = 3.0;
+    }
   } else {
-    uv = d.xy / max(ad.z, 1e-5);
-    fi = d.z >= 0.0 ? 3.0 : 5.0;
+    float inv = 1.0 / max(ad.z, 1e-5);
+    if (d.z >= 0.0) {
+      uv = vec2(0.5 - 0.5 * d.x * inv, 0.5 - 0.5 * d.y * inv);
+      fi = 2.0;
+    } else {
+      uv = vec2(0.5 + 0.5 * d.x * inv, 0.5 - 0.5 * d.y * inv);
+      fi = 4.0;
+    }
   }
-  uv = uv * 0.5 + 0.5;
   vec2 cell = vec2(mod(fi, 3.0), floor(fi / 3.0));
   vec4 t = texture(u_tex, (cell + uv) / vec2(3.0, 2.0));
   if (u_mode == 2) o = vec4(mix(vec3(1.0), t.rgb, u_fade), 1.0);
@@ -3370,6 +3389,9 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
       }
       pointMip[k] = cut && some ? 1 : 0;
     }
+    // 记下树叶层与点采样层：资源包覆盖层 setLayer 生成 mip 链时沿用同一规则
+    this._leafLayers = leafLayers;
+    this._pointMip = pointMip;
     for (let l = 1; l < levels; l++) {
       const ns = size >> 1;
       const nx = new Uint8Array(ns * ns * n * 4);
@@ -3486,6 +3508,19 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
   // alpha and the strip canvas
   setLayer(k, px) {
     // (layer k / TEX_STACK, k % TEX_STACK tiles down in it - at every mip level)
+    // 透明像素的 RGB 用邻居颜色填满：流畅模式树叶按不透明绘制（alpha 强制 1），资源包树叶的透明格原本 RGB 是 0，
+    // 不填就会在树叶上渲染出一片片黑点（官方图集 build 时 fillTransparent 已经处理过，覆盖层是后传的像素）
+    const leaf = !!(this._leafLayers && this._leafLayers.has(k));
+    if (leaf && px && px.length >= (this.tile || 16) * (this.tile || 16) * 4) {
+      const S = this.tile || 16;
+      let has0 = false;
+      for (let i = 3; i < S * S * 4; i += 4) if (px[i] === 0) { has0 = true; break; }
+      if (has0) {
+        const cp = new Uint8Array(px);
+        this.fillTransparent(cp, S, 1);
+        px = cp;
+      }
+    }
     const gl = this.gl,
       F = TEX_STACK,
       TS = this.tile || 16,
@@ -3494,6 +3529,22 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
     const unit = gl.getParameter(gl.ACTIVE_TEXTURE);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
+    // mip 链规则与 _uploadAtlas 一致：树叶 / 不透明贴图按 alpha 加权平均，其它镂空（植物、玻璃、火把等）点采样；
+    // 之前一律取左上角像素做 mip，64x 树叶在高 mip 级上出现成片空洞/噪点
+    let point = false;
+    if (!leaf) {
+      let cut = true,
+        some = false;
+      for (let i = 0; i < TS * TS; i++) {
+        const al = px[i * 4 + 3];
+        if (al !== 0 && al !== 255) {
+          cut = false;
+          break;
+        }
+        if (al === 0) some = true;
+      }
+      point = cut && some;
+    }
     let cur = px,
       size = TS;
     for (let l = 0; l < (this.texLevels || 5); l++) {
@@ -3501,7 +3552,32 @@ void main(){ vec4 t = texture(u_tex, v_uv); o = t * vec4(1.0, 1.0, 1.0, v_a); }`
       const ns = size >> 1;
       if (!ns) break;
       const nx = new Uint8Array(ns * ns * 4);
-      for (let y = 0; y < ns; y++) for (let x = 0; x < ns; x++) nx.set(cur.subarray((y * 2 * size + x * 2) * 4, (y * 2 * size + x * 2) * 4 + 4), (y * ns + x) * 4);
+      for (let y = 0; y < ns; y++) for (let x = 0; x < ns; x++) {
+        const o = (y * ns + x) * 4;
+        if (point) {
+          const i = ((y * 2) * size + x * 2) * 4;
+          nx[o] = cur[i];
+          nx[o + 1] = cur[i + 1];
+          nx[o + 2] = cur[i + 2];
+          nx[o + 3] = cur[i + 3];
+          continue;
+        }
+        let r = 0, g = 0, b = 0, a = 0, w = 0;
+        for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+          const i = ((y * 2 + dy) * size + x * 2 + dx) * 4,
+            al = cur[i + 3];
+          a += al;
+          const ww = al + 1;
+          r += cur[i] * ww;
+          g += cur[i + 1] * ww;
+          b += cur[i + 2] * ww;
+          w += ww;
+        }
+        nx[o] = r / w;
+        nx[o + 1] = g / w;
+        nx[o + 2] = b / w;
+        nx[o + 3] = a / 4;
+      }
       cur = nx;
       size = ns;
     }

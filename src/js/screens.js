@@ -4374,6 +4374,26 @@ function rpImgPixels(img, sx, sy, sw, sh, size) {
   cx.drawImage(img, sx || 0, sy || 0, sw || img.width, sh || sw || img.width, 0, 0, S, S);
   return new Uint8Array(cx.getImageData(0, 0, S, S).data.buffer.slice(0));
 }
+// 把 from×from 的 RGBA 像素最近邻缩/放到 to×to（图集分辨率切换时给不同分辨率的资源包贴图用）
+function rpScalePx(px, from, to) {
+  from = from | 0;
+  to = to | 0;
+  if (from === to) return px;
+  const out = new Uint8Array(to * to * 4);
+  for (let y = 0; y < to; y++) {
+    const sy = Math.min(from - 1, Math.floor(y * from / to));
+    for (let x = 0; x < to; x++) {
+      const sx = Math.min(from - 1, Math.floor(x * from / to)),
+        si = (sy * from + sx) * 4,
+        di = (y * to + x) * 4;
+      out[di] = px[si];
+      out[di + 1] = px[si + 1];
+      out[di + 2] = px[si + 2];
+      out[di + 3] = px[si + 3];
+    }
+  }
+  return out;
+}
 function rpLoadImage(u8) {
   return new Promise((res, rej) => {
     const blob = new Blob([u8], {type: 'image/png'}),
