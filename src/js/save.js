@@ -438,6 +438,64 @@ const DB = {
     for (const [cx, cz, v] of list) this.mem.chunks.set(id + ':' + cx + ':' + cz, v);
   }
 };
+// ---- world archive: complete save export/restore ------------------------------------------------
+// A backup is intentionally independent of settings/accounts: it is one world, including every dimension's saved
+// chunks, block entities, player state, world metadata and the world's mod list. The format is JSON with base64 typed
+// arrays so it can be downloaded, stored and restored without depending on IndexedDB internals.
+function backupBytes(u8) {
+  if (typeof rpB64 === 'function') return rpB64(u8);
+  let out = '';
+  for (let i = 0; i < u8.length; i += 0x8000) out += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+function backupBytesDec(s) {
+  if (typeof rpB64Dec === 'function') return rpB64Dec(s);
+  const raw = atob(s), u = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i);
+  return u;
+}
+function backupChunkRecord(rec) {
+  const o = { b: backupBytes(new Uint8Array(rec.b.buffer, rec.b.byteOffset, rec.b.byteLength)), m: backupBytes(new Uint8Array(rec.m.buffer, rec.m.byteOffset, rec.m.byteLength)) };
+  if (rec.w && rec.w.length) o.w = backupBytes(new Uint8Array(rec.w.buffer, rec.w.byteOffset, rec.w.byteLength));
+  return o;
+}
+function backupChunkDecode(rec) {
+  const rb = backupBytesDec(rec.b), rm = backupBytesDec(rec.m);
+  const r = { b: new Uint16Array(rb.buffer, rb.byteOffset, rb.byteLength / 2), m: new Uint16Array(rm.buffer, rm.byteOffset, rm.byteLength / 2) };
+  if (rec.w) { const rw = backupBytesDec(rec.w); r.w = new Uint32Array(rw.buffer, rw.byteOffset, rw.byteLength / 4); }
+  return r;
+}
+async function worldBackupBuild(id) {
+  const meta = await DB.getWorld(id);
+  if (!meta) throw new Error('找不到这个存档');
+  const dims = ['overworld', 'nether', 'end'];
+  const out = { format: 'voxel-world-backup', version: 1, createdAt: Date.now(), meta: DB.plain ? DB.plain(meta) : JSON.parse(JSON.stringify(meta)), chunks: {} };
+  for (const dim of dims) {
+    const sid = dim === 'overworld' ? id : id + '~' + dim;
+    const map = await DB.loadChunks(sid);
+    const arr = [];
+    for (const [k, rec] of map) arr.push([Math.floor(k / 65536) - 32768, k % 65536 - 32768, backupChunkRecord(rec)]);
+    out.chunks[dim] = arr;
+  }
+  return out;
+}
+async function worldBackupRestore(data, opts = {}) {
+  if (!data || data.format !== 'voxel-world-backup' || data.version !== 1 || !data.meta) throw new Error('不是 Voxel 世界备份');
+  const src = DB.plain ? DB.plain(data.meta) : { ...data.meta };
+  const id = opts.id || ('b' + Date.now().toString(36));
+  const meta = { ...src, id, name: (opts.name || src.name || '备份世界') + (opts.suffix || '（备份）'), lastPlayed: Date.now() };
+  await DB.putWorld(meta);
+  for (const dim of ['overworld', 'nether', 'end']) {
+    const sid = dim === 'overworld' ? id : id + '~' + dim;
+    const list = (data.chunks && data.chunks[dim] || []).map(([cx, cz, rec]) => [cx, cz, backupChunkDecode(rec)]);
+    await DB.putChunks(sid, list);
+  }
+  return meta;
+}
+function worldBackupBlob(data) {
+  const text = JSON.stringify(data);
+  return new Blob([text], { type: 'application/json' });
+}
 function encodeChunk(ch) {
   const r = {
     b: new Uint16Array(rleEncode(ch.flatBlocks())),

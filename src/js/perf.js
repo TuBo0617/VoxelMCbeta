@@ -1,9 +1,9 @@
 'use strict';
 
-// 当前正式版本号（F3 顶行、反馈记录、反馈文件名共用；公告 news.js 里最新的 26.4.1version1-hotfix5，换版本时改这里）
-// 同步 Mojang 版本号：Minecraft 26.4（world_version 5136 / protocol 778 / 资源包 104.0 / 数据包 129.0）。
-// 正式版：VOXEL_CHANNEL 留空，显示成 26.4.1version1-hotfix5 正式版。
-const VOXEL_VERSION = '26.4.1version1-hotfix5';
+// 当前正式版本号（F3 顶行、反馈记录、反馈文件名共用；公告 news.js 里最新的 26.4.1version1-hotfix6，换版本时改这里）
+// 同步 Mojang 版本号：Minecraft 26.4.1（world_version 5141 / protocol 779 / 资源包 104.0 / 数据包 129.0）。
+// 正式版：VOXEL_CHANNEL 留空，显示成 26.4.1version1-hotfix6 正式版。
+const VOXEL_VERSION = '26.4.1version1-hotfix6';
 const VOXEL_CHANNEL = '正式版';
 const VOXEL_VERSION_LABEL = VOXEL_VERSION + ' ' + VOXEL_CHANNEL;
 
@@ -1033,7 +1033,7 @@ const F3View = {
       bz = iz,
       L = [];
     L.push({
-      text: `Minecraft 26.4（Voxel ${VOXEL_VERSION_LABEL}）`,
+      text: `Minecraft 26.4.1（Voxel ${VOXEL_VERSION_LABEL}）`,
       color: '#FFFFFF'
     });
     // the vanilla fps line: fps T: <limit> vsync <graphics> <clouds> - in Chinese

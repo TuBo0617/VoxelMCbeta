@@ -3,8 +3,8 @@
 // ---------------------------------------------------------------------------
 // Title background: vanilla's panorama - a cube map turning slowly behind the title screen (and the loading
 // screens). It ships in panorama_data.js as one 3x2 JPEG atlas, faces in PANO_FACES order.
-// 26.4: the atlas is the official 26.4 "Deep Freeze" panorama (ice cave / frozen sea at sunset); its turn speed,
-// starting yaw, pitch and field of view are vanilla's (see the "26.4 panorama" section at the bottom).
+// 26.4.1: the atlas is the official 26.4.1 "Deep Freeze" panorama (ice cave / frozen sea at sunset); its turn speed,
+// starting yaw, pitch and field of view are vanilla's (see the "26.4.1 panorama" section at the bottom).
 // capturePanorama() (a developer tool) can still render another atlas from a title world (no longer shipped).
 // ---------------------------------------------------------------------------
 const PANO_FACES = [{
@@ -164,7 +164,7 @@ Game.prototype.capturePanorama = function (size = 512) {
 };
 
 // ---------------------------------------------------------------------------
-// 26.4: vanilla's own panorama viewpoint and turn.
+// 26.4.1: vanilla's own panorama viewpoint and turn.
 //   Panorama.extractRenderState: spin = wrapDegrees(spin + deltaTicks * panoramaSpeed * 0.1F)   (degrees)
 //     deltaTicks is real time (20 ticks a second); panoramaSpeed = Options.panoramaSpeed, 1.0 by default
 //     -> 2 degrees a second (the old dt * 0.00004 rad/ms here was 2.29)
@@ -233,7 +233,7 @@ Game.prototype.updatePanorama = function (dt) {
   if (this.panoFading) this.panoAlpha = Math.max(0, this.panoAlpha - dt / 1000);
 };
 
-// The 26.4 panorama is not a world we have the seed of: it stays on screen as the title background while the old
+// The 26.4.1 panorama is not a world we have the seed of: it stays on screen as the title background while the old
 // title world is built behind it (as before the official panorama, the title world is the titleCam / seed from
 // PANORAMA's old values). 设备性能 / FPS 检测要测的就是这个实景，所以标题期间照样建（不再跳过 updateChunks）；
 // 检测界面开着时 _panoSuspend 让全景淡出到已经建好的实景，离开检测界面后全景再回来。

@@ -1227,7 +1227,7 @@ class GuestAvatar extends NetPlayer {
     return this.sneaking ? 1.27 : 1.62;
   }
   hurt(a, src) {
-    if (this.creative || this.spectator || this.deadGuest) return false;
+    if (this.creative || this.spectator || this.deadGuest || (src && src.type === 'player' && this.p2pHost && this.p2pHost.opt.pvp === false)) return false;
     const s = src || {},
       from = s.attacker || s.entity || s.source;
     this.peer.link.send({
@@ -1267,9 +1267,11 @@ class LocalHost {
       tags: p2pTags(o.tags),
       priv: !!o.priv,
       allow: p2pAllow(o.allow),
-      max: Math.max(P2P_MIN_PLAYERS, Math.min(P2P_MAX, o.max | 0 || P2P_DEFAULT_MAX)) // 人数上限（含房主）
+      max: Math.max(P2P_MIN_PLAYERS, Math.min(P2P_MAX, o.max | 0 || P2P_DEFAULT_MAX)), // 人数上限（含房主）
+      pvp: o.pvp !== false
     };
     this.nonce = p2pNonceOk(nonce) ? nonce : p2pNonce();
+    this.hostSpawn = g.player && g.player.pos ? [...g.player.pos] : null;
     this.admitted = 0; // 已通过校验、正在握手或已加入的客人（占位用；防两个人同时挤进最后一个位子）
     this.lobbyBus = null;
     this.lobbyTimer = 0;
@@ -1467,6 +1469,15 @@ class LocalHost {
       sat: 5,
       pos: [...(g.player.spawn || m.spawn || g.player.pos)]
     };
+    // A guest's saved place is from its own last visit and may be a bed far from the host. The room's privacy rule
+    // and the host's current position are authoritative: place every guest by the host unless it explicitly has a
+    // nearby saved position (same area, within the host's current load radius).
+    const hostPos = g.player.pos;
+    const savedPos = saved && Array.isArray(saved.pos) ? saved.pos : null;
+    const roomSpawn = Array.isArray(m.near) ? [m.near[0] + 1, m.near[1] + 0.5, m.near[2] + 1] : [...(g.player.spawn || m.spawn || hostPos)];
+    const nearHost = savedPos && Math.hypot(savedPos[0] - hostPos[0], savedPos[2] - hostPos[2]) < 24;
+    const welcomeNear = nearHost ? [...savedPos] : roomSpawn;
+    if (!nearHost) saved = saved ? { ...saved, pos: roomSpawn } : null;
     const sp = g.player.pos;
     const bes = [...g.blockEntities].filter(([k]) => beKey(k)).map(([k, be]) => [k, JSON.parse(beJson(be) || 'null')]),
       parts = [];
@@ -1509,9 +1520,10 @@ class LocalHost {
       weather: g.weather,
       rain: g.rainTarget,
       spawn: g.player.spawn || m.spawn,
-      near: [sp[0], sp[1], sp[2]],
+      near: welcomeNear,
       host: p2pMe(g),
       saved,
+      pvp: this.opt.pvp !== false,
       sponsor: this.sponsor,
       players: [...this.peers.values()].filter(q => q.joined).map(q => q.name)
     });
@@ -1549,6 +1561,12 @@ class LocalHost {
           p.state = m;
           if (!p.joined || !Array.isArray(m.pos) || !m.pos.slice(0, 3).every(Number.isFinite)) return;
           const a = this.avatarOf(p);
+          // A freshly created guest always starts at this host spawn; reject an origin teleport before its first state.
+          if (this.hostSpawn && Math.abs(m.pos[0]) < 1 && Math.abs(m.pos[2]) < 1 && Math.hypot(this.hostSpawn[0], this.hostSpawn[2]) > 8) {
+            a.netPos = [...this.hostSpawn]; a.netPos[1] += 0.5;
+            return;
+          }
+          if (Math.abs(m.pos[0]) > 30000000 || Math.abs(m.pos[2]) > 30000000) return;
           a.netPos = m.pos.slice(0, 3);
           a.lerpN = 2;
           if (Number.isFinite(m.yaw)) a.netYaw = a.netHead = m.yaw;
@@ -1583,9 +1601,18 @@ class LocalHost {
       case 'b':
         for (const [x, y, z, id, meta, wl] of m.list || []) {
           if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(z) || !BLOCKS[id]) continue;
+          if (Math.abs(x) > 30000000 || Math.abs(z) > 30000000 || y < -64 || y > 512) continue;
           p2pBlocks.from = p;
-          g.world.setBlock(x, y, z, id, meta | 0, 3);
-          if (wl !== undefined) g.world.setWaterlogged(x, y, z, !!wl);
+          p2pApplyBlock(g.world, x, y, z, id, meta, wl);
+          const bd = BLOCKS[id];
+          if (bd && bd.door) {
+            const oy = meta & 8 ? y - 1 : y + 1;
+            if (g.world.getBlock(x, oy, z) === id) {
+              const om = g.world.getMeta(x, oy, z), on = (meta & 4) !== 0;
+              const want = (on ? om | 4 : om & ~4) | (oy > y ? 8 : 0);
+              if (g.world.getMeta(x, oy, z) !== want) p2pApplyBlock(g.world, x, oy, z, id, want, undefined);
+            }
+          }
           p2pBlocks.from = null;
         }
         break;
@@ -1636,7 +1663,9 @@ class LocalHost {
       case 'hit':
         {
           const e = g.entities.find(q => q.p2pId === m.id && !q.dead);
-          if (e && e.hurt && typeof m.dmg === 'number' && m.dmg > 0 && m.dmg < 100) e.hurt(m.dmg, {
+          const allowPvp = this.opt.pvp !== false;
+          if (e && e === p.avatar) break;
+          if (allowPvp && e && e.hurt && typeof m.dmg === 'number' && m.dmg > 0 && m.dmg < 100) e.hurt(m.dmg, {
             type: 'player',
             attacker: p.avatar,
             player: true,
@@ -1785,6 +1814,20 @@ class LocalHost {
         r[1] = 'xp';
         r.push({
           v: e.value || e.v || 1
+        });
+      } else if (e instanceof Boat) {
+        r[1] = 'boat';
+        r.push({
+          wood: e.wood || 'oak',
+          chest: !!e.chest,
+          b: +(e.yaw || 0).toFixed(2),
+          rider: e.rider && e.rider !== g.player ? e.rider.name || e.rider.p2pId || '' : e.rider === g.player ? p2pMe(g) : null
+        });
+      } else if (e instanceof Minecart) {
+        r[1] = 'minecart';
+        r.push({
+          kind: e.kind || '',
+          b: +(e.yaw || 0).toFixed(2)
         });
       } else if (e instanceof Mob && e.type) {
         var _ref2, _e$bodyYaw, _e$heldId2;
@@ -1998,6 +2041,7 @@ class LocalGuest {
       structures: m.structures !== false,
       difficulty: m.difficulty,
       hardcore: m.hardcore,
+      pvp: m.pvp !== false,
       cheats: false,
       time: m.time,
       weather: m.weather,
@@ -2021,9 +2065,14 @@ class LocalGuest {
     Sound.loadPack(); // 本地房间房客：事件表 / 音频缓存和单人模式用同一份
     await g.loadWorld(id);
     // a first visit: next to the host
-    if (!m.saved && m.near) {
+    if (m.near && !(m.saved && Array.isArray(m.saved.pos))) {
       const p = g.player;
-      p.pos = [m.near[0] + 1, m.near[1] + 0.5, m.near[2] + 1];
+      p.pos = [m.near[0], m.near[1], m.near[2]];
+      p.prev = [...p.pos];
+      p.spawn = m.spawn;
+    } else if (m.saved && Array.isArray(m.saved.pos)) {
+      const p = g.player;
+      p.pos = [...m.saved.pos];
       p.prev = [...p.pos];
       p.spawn = m.spawn;
     }
@@ -2089,8 +2138,17 @@ class LocalGuest {
               this.keys.add(k);
               if (w.savedIndex) w.savedIndex.add(k);
               if (w.chunks.has(k)) {
-                w.setBlock(x, y, z, id, meta, 3);
-                if (wl !== undefined) w.setWaterlogged(x, y, z, !!wl);
+                p2pApplyBlock(w, x, y, z, id, meta, wl);
+                // A door has two cells sharing open state. Reconcile the other cell when a legacy/partial update arrives.
+                const bd = BLOCKS[id];
+                if (bd && bd.door) {
+                  const oy = meta & 8 ? y - 1 : y + 1;
+                  if (w.getBlock(x, oy, z) === id) {
+                    const om = w.getMeta(x, oy, z), on = (meta & 4) !== 0;
+                    const want = (oy < y ? (on ? om | 4 : om & ~4) : (on ? om | 4 : om & ~4) | 8);
+                    if (w.getMeta(x, oy, z) !== want) p2pApplyBlock(w, x, oy, z, id, want, undefined);
+                  }
+                }
               } else if (w.savedChunks) w.savedChunks.delete(k); // (read again from the host when it loads)
             }
           } finally {
@@ -2134,6 +2192,7 @@ class LocalGuest {
             type: 'mob',
             name: m.name
           } : null;
+          if (m.kind === 'player' && ((g.p2pHost && g.p2pHost.opt.pvp === false) || g.p2pPvp === false)) break;
           try {
             p.hurt(m.dmg, {
               type: m.kind === 'player' ? 'player' : m.kind || 'mob',
@@ -2220,6 +2279,14 @@ class LocalGuest {
         } else if (type === 'xp') {
           e = new ExperienceOrb(g, x, y, z, d.v || 1);
           e.tick = netItemTick;
+        } else if (type === 'boat' && typeof Boat !== 'undefined') {
+          e = new Boat(g, x, y, z, d && d.wood || 'oak', !!(d && d.chest));
+          e.tick = netVehicleTick;
+          e.canRide = false;
+        } else if (type === 'minecart' && typeof Minecart !== 'undefined') {
+          e = new Minecart(g, x, y, z, d && d.kind || '');
+          e.tick = netVehicleTick;
+          e.canRide = false;
         } else {
           try {
             e = createMob(g, type, x, y, z);
@@ -2258,7 +2325,15 @@ class LocalGuest {
       e.netPos = [x, y, z];
       e.lerpN = 3;
       e.netYaw = yaw;
-      if (type === 'player') {
+      if (type === 'boat') {
+        e.wood = d && d.wood || e.wood || 'oak';
+        e.chest = !!(d && d.chest);
+        e.yaw = yaw;
+        if (e.rider && e.rider !== g.player) e.rider = null;
+      } else if (type === 'minecart') {
+        e.kind = d && d.kind || e.kind || '';
+        e.yaw = yaw;
+      } else if (type === 'player') {
         e.name = String(d.name || '?').slice(0, 32);
         e.look = p2pLook(d.look);
         e.heldId = p2pItem(d.held);
@@ -2429,13 +2504,35 @@ class LocalGuest {
     return Promise.resolve(out);
   };
   DB.getChunk = (id, cx, cz) => isP2P(id) ? game.p2pGuest ? game.p2pGuest.requestChunk(cx, cz) : Promise.resolve(undefined) : gc(id, cx, cz);
+  // Apply authoritative block state without treating it as a local edit. A guest's echoed block update must
+  // still relight the chunk: flags 2 skips light propagation and left old terrain dark until another click/update.
+  const p2pApplyBlock = (w, x, y, z, id, meta, wl) => {
+    const hadWl = w.isWaterlogged(x, y, z);
+    const changed = w.setBlock(x, y, z, id, meta | 0, 3);
+    if (wl !== undefined && hadWl !== !!wl) w.setWaterlogged(x, y, z, !!wl);
+    // flags 2 only skips the first relight; call it after the authoritative id/meta has settled.
+    const ch = w.getChunk(x >> 4, z >> 4);
+    if (ch && (changed || wl !== undefined)) {
+      ch.lit = false;
+      w.relight(x, y, z);
+    }
+    return changed;
+  };
+  // Door/redstone toggles can produce two metadata edits in one tick. Keep the authoritative final state and broadcast
+  // it in the same ordered channel; this prevents one side replaying an intermediate half-open door state.
+  const p2pDoorSnapshot = (w, x, y, z) => {
+    const id = w.getBlock(x, y, z), b = BLOCKS[id];
+    if (!b || !b.door) return null;
+    const base = w.getMeta(x, y, z) & 8 ? y - 1 : y;
+    return [x, base, z, id, w.getMeta(x, base, z), w.getMeta(x, base + 1, z)];
+  };
   // block changes: the host's go to the guests; the guest's to the host (unless they came from there)
   const sb = World.prototype.setBlock,
     sm = World.prototype.setMeta,
     swl = World.prototype.setWaterlogged;
   const relay = (w, x, y, z) => {
     const g = typeof game !== 'undefined' && game;
-    if (!g || g.world !== w) return;
+    if (!g || g.world !== w || p2pBlocks.applying || p2pBlocks.from) return;
     const id = w.getBlock(x, y, z),
       meta = w.getMeta(x, y, z),
       wl = w.isWaterlogged(x, y, z) ? 1 : 0;
@@ -2652,6 +2749,7 @@ class LocalRoomScreen extends FormScreen {
     this.usePass = false;
     this.tags = [];
     this.priv = false;
+    this.pvp = true;
     this.allow = P2P_ALLOW.slice();
     this.max = P2P_DEFAULT_MAX;
     this.msg = '';
@@ -2664,6 +2762,7 @@ class LocalRoomScreen extends FormScreen {
         this.name = p2pRoomName(s.name || '');
         this.tags = p2pTags(s.tags);
         this.priv = !!s.priv;
+        this.pvp = s.pvp !== false;
         this.allow = p2pAllow(s.allow);
         this.max = Math.max(P2P_MIN_PLAYERS, Math.min(P2P_MAX, s.max | 0 || P2P_DEFAULT_MAX));
         this.usePass = !!s.usePass;
@@ -2717,6 +2816,19 @@ class LocalRoomScreen extends FormScreen {
       tip: ['私密房间不会出现在联机大厅里，只能凭房间码加入（建议同时设密码）'],
       onClick: () => {
         this.priv = !this.priv;
+        this.tell('');
+        this.layout();
+      }
+    }, {
+      x: x0 + w0 - privW - 86,
+      y,
+      w: 82,
+      h: 20,
+      gold: this.pvp,
+      label: () => this.pvp ? 'PVP：开' : 'PVP：关',
+      tip: ['房间内玩家之间是否允许互相伤害'],
+      onClick: () => {
+        this.pvp = !this.pvp;
         this.tell('');
         this.layout();
       }
@@ -2996,6 +3108,7 @@ class LocalRoomStatusScreen extends MenuScreen {
     const flags = [];
     if (H.opt.priv) flags.push('私密（不在大厅显示）');else flags.push('公开（联机大厅可见）');
     flags.push(H.opt.pass ? '有密码' : '无密码');
+    flags.push(H.opt.pvp === false ? 'PVP 关' : 'PVP 开');
     if (H.opt.tags.length) flags.push('标签：' + H.opt.tags.join(' '));
     flags.push('允许：' + H.opt.allow.map(p2pKindLabel).join('/'));
     Font.draw(c, fitText(flags.join(' · '), this.w0), this.x0, 62, '#A0A0A0');

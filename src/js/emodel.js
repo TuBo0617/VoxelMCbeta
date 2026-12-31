@@ -813,13 +813,16 @@ const CEM = {
     // 原版没有同名部件时才会被 <id>.rx/tx... 命中；否则如 Fresh Animations 的 body.ty/leg1.ty 会落到自定义
     // 子节点上，和原版父节点的位置/旋转叠加，身体竖起、四肢错位）。
     const nodes = new Map(),
+      nodeNames = new Map(),
       anims = [];
     const canonical = new Map();
     nodes.set('root', m.root);
     canonical.set('root', m.root);
+    nodeNames.set(m.root, 'root');
     for (const [nm, nd] of vanilla) {
       nodes.set(nm, nd);
       canonical.set(nm, nd);
+      nodeNames.set(nd, nm);
     }
     // jem 里的 part 别名（leg1..4、back_left_leg…）也指向替换后的原版部件
     for (const { name, alias } of plan) {
@@ -827,12 +830,14 @@ const CEM = {
       if (v && alias && !nodes.has(alias)) {
         nodes.set(alias, v);
         canonical.set(alias, v);
+        nodeNames.set(v, name === '' ? 'root' : name);
       }
     }
     const reg = n => {
       if (n.name && !nodes.has(n.name)) {
         nodes.set(n.name, n);
         canonical.set(n.name, n);
+        nodeNames.set(n, n.name);
       }
     };
     const tw0 = (Array.isArray(d.textureSize) && d.textureSize[0]) || 64,
@@ -842,7 +847,7 @@ const CEM = {
       if (Array.isArray(ent.animations)) for (const a of ent.animations) if (a && typeof a === 'object') anims.push(a);
       (name === '' ? m.root : vanilla.get(name)).kids.push(cn);
     }
-    m.cem = { anims, nodes, canonical, mstate: {}, lastFid: -1 };
+    m.cem = { anims, nodes, canonical, nodeNames, mstate: {}, lastFid: -1 };
     return true;
   },
   // 农场动物（drawFarmMob）与幼年人形（drawBabyHumanoid）在 mobitems.js 的 drawMob 包装里被直接短路，
@@ -1081,7 +1086,8 @@ const CEM = {
       // 多个别名（leg1 / right_hind_leg 等）指向同一个原版部件：共享同一份状态，避免互相覆盖。
       let o = seen.get(nd);
       if (!o) {
-        o = ms[id] || (ms[id] = {});
+        const key = (st.nodeNames && st.nodeNames.get(nd)) || id;
+        o = ms[key] || (ms[key] = {});
         o.rx = nd.xRot || 0;
         o.ry = nd.yRot || 0;
         o.rz = nd.zRot || 0;
@@ -1096,6 +1102,31 @@ const CEM = {
         seen.set(nd, o);
       }
       s[id] = o;
+      if (st.nodeNames && st.nodeNames.get(nd)) s[st.nodeNames.get(nd)] = o;
+    }
+    // 自定义节点（例如 Fresh Animations 的 head2 / right_eye / r_pupil）既可能是被写入的动画通道，
+    // 也可能是同一组表达式随后读取的通道。表达式按 JPM 顺序执行，读取到的必须是本帧截至目前写入的新值，
+    // 而不是初始姿态；否则 eye_white.sy / visible 会读到旧值，眨眼后眼睛不再恢复。
+    const live = Object.create(null);
+    const nodeState = nd => {
+      const key = (st.nodeNames && st.nodeNames.get(nd)) || '';
+      return key && st.mstate[key];
+    };
+    for (const [id, nd] of st.nodes) {
+      const o = s[id];
+      if (!o) continue;
+      live[id] = new Proxy(o, {
+        get: (t, k) => {
+          const cur = nodeState(nd);
+          return cur && k in cur ? cur[k] : t[k];
+        },
+        set: (t, k, v) => {
+          const cur = nodeState(nd);
+          if (cur) cur[k] = v;
+          t[k] = v;
+          return true;
+        }
+      });
     }
     return s;
   },
@@ -1107,6 +1138,27 @@ const CEM = {
     const e = c.e;
     if (!e || !st.anims || !st.anims.length) return;
     const s = this.scopeFor(m, e, c.a || 0);
+    const live = Object.create(null);
+    const nodeState = nd => {
+      const key = (st.nodeNames && st.nodeNames.get(nd)) || '';
+      return key && st.mstate[key];
+    };
+    for (const [id, nd] of st.nodes) {
+      const o = s[id];
+      if (!o) continue;
+      live[id] = new Proxy(o, {
+        get: (t, k) => {
+          const cur = nodeState(nd);
+          return cur && k in cur ? cur[k] : t[k];
+        },
+        set: (t, k, v) => {
+          const cur = nodeState(nd);
+          if (cur) cur[k] = v;
+          t[k] = v;
+          return true;
+        }
+      });
+    }
     for (const obj of st.anims) {
       for (const k in obj) {
         const src = obj[k];
@@ -1126,16 +1178,20 @@ const CEM = {
         if (i <= 0) continue;
         const id = k.slice(0, i),
           ch = k.slice(i + 1),
-          o = s[id];
+          o = live[id] || s[id];
         if (!o || typeof o !== 'object') continue;
         if (ch === 'visible' || ch === 'visible_boxes') o[ch] = !!val;else if (ch in o) o[ch] = val;
       }
     }
-    // 写回节点（下一次 EM.reset 会重置，但本帧绘制要用）
+    // 写回节点（下一次 EM.reset 会重置，但本帧绘制要用）。所有实际节点都写回：
+    // Fresh Animations 的 eye / eye_white / pupil / eyelid 是 jem 自定义节点，不是原版通道别名；
+    // 之前只写 canonical 节点会把它们本帧的 visible / sy 等动画结果丢掉，表现为眼睛整个不见。
+    const written = new Set();
     for (const [id, nd] of st.nodes) {
-      if (!nd || (st.canonical && st.canonical.get(id) !== nd)) continue;
-      const o = st.mstate[id];
+      if (!nd || written.has(nd)) continue;
+      const o = st.mstate[id] || st.mstate[(st.nodeNames && st.nodeNames.get(nd)) || ''];
       if (!o) continue;
+      written.add(nd);
       nd.xRot = o.rx;
       nd.yRot = o.ry;
       nd.zRot = o.rz;

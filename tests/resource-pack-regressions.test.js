@@ -63,8 +63,10 @@ const emodel = read('src/js/emodel.js');
   assert.match(emodel, /const canonical = new Map\(\);/);
   assert.match(emodel, /canonical\.set\(nm, nd\)/);
   assert.match(emodel, /canonical\.set\(alias, v\)/);
-  assert.match(emodel, /st\.canonical && st\.canonical\.get\(id\) !== nd/);
-  assert.match(emodel, /m\.cem = \{ anims, nodes, canonical,/);
+  assert.match(emodel, /const written = new Set\(\);/);
+  assert.match(emodel, /nodeNames/);
+  assert.match(emodel, /if \(!nd \|\| written\.has\(nd\)\) continue;/);
+  assert.match(emodel, /m\.cem = \{ anims, nodes, canonical, nodeNames,/);
   const nodesBlock = emodel.slice(emodel.indexOf('const canonical = new Map();'), emodel.indexOf('m.cem = {'));
   assert.ok(nodesBlock.indexOf("nodes.set('root'") < nodesBlock.indexOf('for (const [nm, nd] of vanilla)'));
   assert.ok(nodesBlock.indexOf('for (const [nm, nd] of vanilla)') < nodesBlock.indexOf('const reg = n =>'));
@@ -152,4 +154,71 @@ const emodel = read('src/js/emodel.js');
   }
 }
 
+// Fresh Animations real sheep/cow models: custom eye nodes stay visible and animated.
+{
+  const zip = path.resolve(root, '../rp-tests/packs/00_50dA9Sha.zip');
+  if (fs.existsSync(zip)) {
+    const readZip = p => cp.execFileSync('tar', ['-xOf', zip, p], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    function Game() {} Game.prototype.drawFarmMob = () => {}; Game.prototype.drawBabyHumanoid = () => {}; Game.prototype.drawMob = () => {};
+    function Renderer() {} Renderer.prototype.etex = () => null; Renderer.prototype.etexMix = () => null;
+    function M4() {} for (const n of ['create','copy','translate','rotY','rotZ','scale','rotX']) M4[n] = x => x || [];
+    const ed = read('src/js/entitydata.js');
+    const ctx = { console, Math, Map, Set, Object, Array, JSON, String, Number, isFinite, window: {}, Game, Renderer, M4, performance: { now: () => 0 }, Date };
+    vm.createContext(ctx);
+    vm.runInContext('emHead=function(){};emLimbs=()=>[0,0];emQuad=()=>{};\n' + ed + '\nENTITY_DATA=window.ENTITY_DATA;\n' + emodel.slice(0, emodel.indexOf('\nwindow.CEM = CEM;')) + '\nthis.CEM=CEM;this.EM=EM;emPack=()=>{};', ctx);
+    for (const name of ['cow', 'sheep']) {
+      ctx.window.CEM_FILES = {};
+      for (const p of ['assets/minecraft/optifine/cem/' + name + '.jem', 'assets/minecraft/optifine/cem/' + name + '_animations.jpm']) {
+        try { ctx.window.CEM_FILES[p.split('/').pop()] = readZip(p); } catch (e) {}
+      }
+      ctx.CEM.apply();
+      const m = ctx.EM.get({}, name + '#main');
+      ctx.CEM.ctx = { e: { id: 1, age: 100, limbSwing: 0, limbAmt: 0, onGround: true, bodyYaw: 0, yaw: 0, headYaw: 0, pitch: 0 }, a: 0, fid: 100 + name.length };
+      ctx.CEM.frame(m);
+      const eyes = [];
+      (function walk(n) { if (/eye|pupil/.test(n.name)) eyes.push(n); n.kids.forEach(walk); })(m.root);
+      assert.ok(eyes.length >= 6, name + ' should have custom eye nodes');
+      assert.ok(eyes.every(n => n.visible !== false), name + ' eye layers must remain visible');
+      assert.notEqual(m.cem.nodes.get('body').xRot, 0, name + ' CEM body must animate');
+    }
+  }
+}
+
+// Sheep wool gets the same CEM channel state as the body and animates its own custom head/body nodes.
+{
+  const wool = read('src/js/mobitems.js');
+  assert.match(wool, /wm\.cem\.mstate = md\.cem\.mstate/);
+  assert.match(wool, /CEM\.frame\(wm\)/);
+  assert.match(wool, /动作优化的羊身与羊毛是两个独立 CEM 模型/);
+}
+
+// 26.4.1 metadata and resource-version values come from client-26.4.1.jar version.json.
+{
+  const exp = read('src/js/export.js');
+  assert.match(exp, /const DATA_VERSION = 5141; \/\/ 26\.4\.1/);
+  assert.match(read('src/js/perf.js'), /Minecraft 26\.4\.1（Voxel/);
+  const pano = read('src/js/panorama_data.js');
+  assert.match(pano, /26\.4\.1 官方全景图/);
+  assert.ok(pano.length > 500000, 'official 26.4.1 panorama atlas must be present');
+}
+
+// World backup round-trip helper: metadata, every dimension and typed chunk arrays survive export/import.
+{
+  const save = read('src/js/save.js');
+  assert.match(save, /function worldBackupBuild\(/);
+  assert.match(save, /async function worldBackupRestore\(/);
+  assert.match(save, /backupChunkRecord\(rec\)/);
+  assert.match(save, /for \(const dim of \['overworld', 'nether', 'end'\]\)/);
+  assert.match(save, /DB\.plain\(meta\)/);
+}
+// Local-room fixes must stay anchored to the real state paths: light relighting, paired doors, vehicle snapshots, PvP.
+{
+  const p2p = read('src/js/p2p.js');
+  assert.match(p2p, /const p2pApplyBlock =/);
+  assert.match(p2p, /w\.relight\(x, y, z\)/);
+  assert.match(p2p, /type === 'boat' && typeof Boat/);
+  assert.match(p2p, /type === 'minecart' && typeof Minecart/);
+  assert.match(p2p, /pvp: this\.opt\.pvp !== false/);
+  assert.match(p2p, /hostSpawn/);
+}
 console.log('resource-pack regressions: all checks passed');

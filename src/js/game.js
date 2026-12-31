@@ -2669,6 +2669,11 @@ class Game {
     };
     p.vel = [0, 0, 0];
     p.hurtTime = 0; // (wakes a new hurt only: the last one's count doesn't go down in bed - the player got up at once)
+    if (this.ui && this.ui.cursor) {
+      const left = p.inv.add(this.ui.cursor);
+      if (left) this.dropFromPlayer({ ...this.ui.cursor, count: left });
+      this.ui.cursor = null;
+    }
     this.ui.message('正在睡觉…（' + (touchOn(this) ? '点击潜行按钮' : '按 Shift ') + '起床）', '#AAAAAA');
   }
   tickSleep() {
@@ -2687,6 +2692,12 @@ class Game {
     const wake = bindDown(this, 'sneak') || p.hurtTime > 0;
     // in a room the server keeps the night and wakes everyone (netSelfMeta ends this); sneaking asks it to get up
     // (not all dark there: the others may stay up a long while)
+    // Any stack held by the inventory screen belongs to the player while the world is modal/asleep.
+    if (this.ui && this.ui.cursor) {
+      const left = p.inv.add(this.ui.cursor);
+      if (left) this.dropFromPlayer({ ...this.ui.cursor, count: left });
+      this.ui.cursor = null;
+    }
     if (s.net) {
       this.sleepFade = Math.min(0.7, this.sleepFade);
       if (wake && !s.asked && this.net) {
@@ -2711,6 +2722,13 @@ class Game {
       if (this.stats && this.stats.custom) this.stats.custom.time_since_rest = 0;
     }
     if (s.t >= 100 || wake) {
+      // Before waking, return a cursor/grid stack left from an inventory interaction; otherwise the next hotbar
+      // switch hides it until the player reopens the screen (the reported “sleeping then switching items disappears”).
+      if (this.ui && this.ui.cursor) {
+        const left = p.inv.add(this.ui.cursor);
+        if (left) this.dropFromPlayer({ ...this.ui.cursor, count: left });
+        this.ui.cursor = null;
+      }
       this.sleeping = null;
       this.standUp(s);
       // 26.3 稻草床：睡完就毁（官方 StrawBedBlock.destroyBed：音效 + 直接消失），两格一起拆
@@ -3644,6 +3662,14 @@ class Game {
     const p = this.player,
       held = p.inv.held,
       def = held && ITEMS[held.id];
+    // Local-room guests are real player targets. The host must never damage its own avatar twice through the mirror
+    // path, and a room may disable PvP explicitly.
+    if (e && typeof GuestAvatar !== 'undefined' && e instanceof GuestAvatar) {
+      if (!this.p2pHost || this.p2pHost.opt.pvp === false) return false;
+    }
+    // A remote/network player is also a player target. PvP is server-authoritative; local rooms carry the gamerule
+    // in p2p settings, and vanilla servers reject damage themselves. Never treat own NetPlayer as an enemy.
+    if (e && e.type === 'player' && e !== p && ((this.p2pHost && this.p2pHost.opt.pvp === false) || (this.p2pGuest && this.p2pPvp === false))) return false;
     const str = this.attackStrength();
     let dmg = Math.max(0, (def && def.attack ? def.attack : 1) + effectAttackBonus(p)) * (0.2 + str * str * 0.8);
     // the mace's smash (equip.js): vanilla getAttackDamageBonus comes after the cool-down's scaling, before a crit - so a
@@ -3672,7 +3698,12 @@ class Game {
     p.attackT = 0;
     const fa = heldEnch(p, 'fire_aspect');
     if (fa && !e.fireproof && e instanceof Living) e.fire = Math.max(e.fire || 0, 80 * fa);
-    const hit = e.parts && this.targetPart ? e.hurtPart(this.targetPart, dmg, src) : e.hurt(dmg, src);
+    let hit = false;
+    try {
+      hit = e.parts && this.targetPart ? e.hurtPart(this.targetPart, dmg, src) : e.hurt(dmg, src);
+    } catch (err) {
+      this.reportError('attack ' + (e && e.type || 'entity'), err, true);
+    }
     if (hit) {
       if (def && def.durability) this.damageHeld(def.tool && def.tool.type === 'sword' ? 1 : 2);
       p.exhaust(0.1);
@@ -3893,6 +3924,7 @@ class Game {
         const m = w.getMeta(x, y, z),
           base = m & 8 ? y - 1 : y;
         const bm = w.getMeta(x, base, z) ^ 4;
+        // A replayed/remote use must toggle exactly once and keep the lower/upper halves in lockstep.
         w.setMeta(x, base, z, bm);
         w.setMeta(x, base + 1, z, bm | 8);
         Sound.door([x, y, z], !!(bm & 4), b.key);

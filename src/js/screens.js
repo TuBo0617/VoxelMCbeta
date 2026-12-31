@@ -375,31 +375,49 @@ class WorldListScreen extends MenuScreen {
     }, {
       x: cx - 154,
       y: u.h - 28,
-      w: 72,
+      w: 50,
+      h: 20,
+      label: '导出',
+      enabled: has,
+      tip: ['导出完整世界存档（所有维度、玩家状态和模组列表）'],
+      onClick: () => this.backup()
+    }, {
+      x: cx - 100,
+      y: u.h - 28,
+      w: 50,
+      h: 20,
+      label: '恢复',
+      enabled: true,
+      tip: ['从 Voxel 世界备份文件恢复为新的安全副本'],
+      onClick: () => this.restore()
+    }, {
+      x: cx - 46,
+      y: u.h - 28,
+      w: 44,
       h: 20,
       label: '编辑',
       enabled: has,
       onClick: () => g.ui.open(new EditWorldScreen(g, this, list[this.sel]))
     }, {
-      x: cx - 76,
+      x: cx + 4,
       y: u.h - 28,
-      w: 72,
+      w: 44,
       h: 20,
       label: '删除',
       enabled: has,
       onClick: () => this.del()
     }, {
-      x: cx + 4,
+      x: cx + 54,
       y: u.h - 28,
-      w: 72,
+      w: 44,
       h: 20,
       label: '重建',
       enabled: has,
       onClick: () => g.ui.open(new CreateWorldScreen(g, this, list[this.sel]))
     }, {
-      x: cx + 82,
+      x: cx + 104,
       y: u.h - 28,
-      w: 72,
+      w: 50,
       h: 20,
       label: '取消',
       onClick: () => this.onEsc()
@@ -449,6 +467,41 @@ class WorldListScreen extends MenuScreen {
     };
     inp.click();
   }
+  async backup() {
+    const w = this.shown()[this.sel];
+    if (!w) return;
+    this.game.ui.message('正在准备世界备份…', '#AAAAAA');
+    try {
+      const data = await worldBackupBuild(w.id);
+      const blob = worldBackupBlob(data), a = document.createElement('a'), url = URL.createObjectURL(blob);
+      a.href = url;
+      a.download = (w.name || 'world').replace(/[\\/:*?"<>|]/g, '_') + '-' + new Date().toISOString().slice(0, 10) + '.voxelbackup.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      this.game.ui.message('世界备份已导出（所有维度、玩家和模组列表）', '#55FF55');
+    } catch (e) { this.game.ui.message('备份失败：' + (e && e.message || e), '#FF5555'); }
+  }
+  restore() {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = '.json,application/json';
+    inp.onchange = async () => {
+      const f = inp.files && inp.files[0];
+      if (!f) return;
+      this.game.ui.message('正在恢复世界备份…', '#AAAAAA');
+      try {
+        const raw = await f.text();
+        let data;
+        try { data = JSON.parse(raw); } catch (e) { throw new Error('备份文件损坏或不是有效的 JSON'); }
+        if (!data || data.format !== 'voxel-world-backup' || !data.meta || !data.chunks) throw new Error('不是 Voxel 世界备份文件');
+        const meta = await worldBackupRestore(data, { name: (data.meta && data.meta.name) || '备份世界' });
+        this.worlds = await DB.listWorlds();
+        this.sel = this.worlds.findIndex(x => x.id === meta.id);
+        this.layout();
+        this.game.ui.message('备份已恢复为新的安全副本：' + meta.name, '#55FF55');
+      } catch (e) { this.game.ui.message('恢复失败：' + (e && e.message || e), '#FF5555'); }
+    };
+    inp.click();
+  }
   del() {
     const w = this.shown()[this.sel];
     if (!w) return;
@@ -471,6 +524,7 @@ class WorldListScreen extends MenuScreen {
     ui.nine('text_field_hl', this.search.x, this.search.y, this.search.w, this.search.h, 1);
     if (!ui.input.value && document.activeElement !== ui.input) Font.draw(c, '搜索世界', this.search.x + 4, this.search.y + 6, '#707070');
     if (DB.backend === 'memory') Font.center(c, '注意：当前浏览器禁止本地存储，存档在关闭页面后会丢失', cx, bottom + 2, '#FF5555');
+    else Font.center(c, '「导出」保存完整世界备份；「恢复」会新建安全副本，不覆盖原存档', cx, bottom + 2, '#808080');
     if (!this.worlds) {
       Font.center(c, '加载世界列表中', cx, top + 20, '#FFFFFF');
       return;
@@ -521,7 +575,7 @@ class WorldListScreen extends MenuScreen {
       };
       if (w.hardcore) part('极限模式', '#FF0000');else part(w.mode === 'creative' ? '创造模式' : w.mode === 'spectator' ? '旁观模式' : '生存模式', '#808080');
       if ((_w$cheats = w.cheats) !== null && _w$cheats !== void 0 ? _w$cheats : true) part(', 命令', '#808080');
-      part(', 26.2', '#808080');
+      part(', 26.4.1', '#808080');
     });
     c.restore();
     if (!list.length && this.filter) Font.center(c, '找不到匹配的世界', cx, top + 20, '#AAAAAA');
@@ -650,14 +704,24 @@ class EditWorldScreen extends MenuScreen {
       w: 200,
       h: 20,
       label: '进行备份',
-      ...no
+      tip: ['导出完整世界存档（所有维度、玩家状态和模组列表）'],
+      onClick: async () => {
+        try {
+          const data = await worldBackupBuild(this.world.id);
+          const blob = worldBackupBlob(data), a = document.createElement('a'), url = URL.createObjectURL(blob);
+          a.href = url; a.download = (this.world.name || 'world').replace(/[\\/:*?"<>|]/g, '_') + '.voxelbackup.json'; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 2000);
+          this.game.ui.message('世界备份已导出', '#55FF55');
+        } catch (e) { this.game.ui.message('备份失败：' + (e && e.message || e), '#FF5555'); }
+      }
     }, {
       x: cx - 100,
       y: 149,
       w: 200,
       h: 20,
       label: '打开备份文件夹',
-      ...no
+      tip: ['备份文件会保存在浏览器下载目录'],
+      onClick: () => this.game.ui.message('备份会保存到浏览器下载目录（.voxelbackup.json）', '#AAAAAA')
     }, {
       x: cx - 100,
       y: 173,

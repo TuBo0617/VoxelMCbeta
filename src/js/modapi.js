@@ -693,7 +693,10 @@
   const oy = g => g && g.world && g.world.minY || 0;
   const live = () => {
     const g = S.game;
-    return g && g.world && g.state === 'play' && !g.net && !g.p2pGuest ? g : null;
+    // Mod integration must work for local-room guests too; the old !g.p2pGuest test made every mod event vanish in
+    // multiplayer, including Tinkers' tool/block interactions. Network-server play remains untouched because its
+    // inventory/world is authoritative on the server.
+    return g && g.world && g.state === 'play' && !g.net ? g : null;
   };
   const keyAt = (g, x, y, z) => {
     const id = g.world.getBlock(x, y, z);
@@ -804,6 +807,7 @@
       if (t && !p.sneaking && !this.targetEntity) {
         const k = BLOCKS[t.id] && BLOCKS[t.id].key,
           f = O._useBlock[k];
+        // Built-in Tinkers' block handlers check g.net themselves; local-room guests still run the generic mod layer.
         if (f) {
           const ev = make({
             x: t.pos[0],

@@ -108,7 +108,17 @@ Game.prototype.drawFarmMob = function (e, ip, a, env, l) {
     const wm = EM.get(r, e.baby ? 'sheep_baby#wool' : 'sheep#wool');
     if (wm) {
       EM.reset(wm);
+      // 动作优化的羊身与羊毛是两个独立 CEM 模型（sheep 与 sheep_wool），相同 JPM 动画应落在对应节点上。
+      // 先复制主模型已经算出的原版姿态，再让 CEM 对羊毛层跑同一套表达式；复用主模型的变量/通道状态，
+      // 避免两层各自推进产生一帧偏差。自定义节点（身体、头、眼、嘴等）也会写回羊毛模型。
       EM.copy(md, wm);
+      if (wm.cem) {
+        if (md.cem) {
+          wm.cem.mstate = md.cem.mstate;
+          wm.cem.lastFid = -1;
+        }
+        if (typeof CEM !== 'undefined' && CEM.frame) CEM.frame(wm);
+      }
       let col = WOOL_RGB[e.woolColor] || [1, 1, 1];
       if (e.customName === 'jeb_') {
         const t = (e.age + a) / 25,
