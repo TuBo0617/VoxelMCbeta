@@ -4610,6 +4610,8 @@ async function rpCollectItems(items) {
     imgOv = [],
     cem = {},
     mcmeta = {},
+    models = {},
+    blockstates = {},
     randE = {},
     randB = {},
     sndFiles = {},
@@ -4686,6 +4688,24 @@ async function rpCollectItems(items) {
     if (m) rel = m[1];else {
       m = /^(textures|sounds|shaders|font|lang|models|blockstates|optifine|emf|mcpatcher)\/(.+)$/i.exec(path);
       if (m) rel = m[1].toLowerCase() + '/' + m[2];
+    }
+    // 方块模型与方块状态（Java 资源包）。先收进资源包自己的表中，父模型可跨 namespace
+    // （Better Leaves 的 minecraft:block/oak_leaves 继承 betterleaves:block/leaves）。
+    const bm = /^(models\/block|blockstates)\/(.+)\.json$/i.exec(path.replace(/^assets\/[^/]+\//i, ''));
+    if (bm) {
+      if (it.size <= 2 * 1024 * 1024) {
+        try {
+          const obj = JSON.parse(vuiTextDecode(await rpItemBytes(it)));
+          if (obj && typeof obj === 'object') {
+            const ns = /\/assets\/([^/]+)\//i.exec('/' + path);
+            const key = (ns ? ns[1].toLowerCase() : 'minecraft') + ':' + bm[2];
+            if (bm[1].toLowerCase() === 'models/block') models[key] = obj;
+            else blockstates[key] = obj;
+            filesN++;
+          }
+        } catch (e) {}
+      } else skipped++;
+      continue;
     }
     if (rel === null) {
       if (/\/assets\//i.test(path)) skipped++;
@@ -4847,6 +4867,8 @@ async function rpCollectItems(items) {
     mcmeta,
     randE,
     randB,
+    models,
+    blockstates,
     sndFiles,
     soundsJson,
     fontJson,
@@ -5169,7 +5191,9 @@ async function rpBuildPack(col) {
     if (layers.length) sky = {layers, files};
   }
   const cemN = col.cem ? Object.keys(col.cem).length : 0;
-  if (!matched && !ent.size && !cemN && !imgOvOut.length && !snd && !randE && !col.fullbright && !font && !sky) {
+  const customModels = Object.keys(col.models || {}).length;
+  const customBlockstates = Object.keys(col.blockstates || {}).length;
+  if (!matched && !ent.size && !cemN && !imgOvOut.length && !snd && !randE && !col.fullbright && !font && !sky && !customModels && !customBlockstates) {
     const had = imgs.length || part.length || imgOv.length || (col.ent || []).length;
     const kinds = Object.keys(col.other || {});
     if (had) throw new Error('找到的贴图都对不上本复刻版的贴图名（需要 assets/minecraft/textures/block、item、particle、gui 或 entity 下的 PNG）');
@@ -5191,6 +5215,8 @@ async function rpBuildPack(col) {
     imgOv: imgOvOut.length ? imgOvOut : null,
     snd,
     randE,
+    models: customModels ? col.models : null,
+    blockstates: customBlockstates ? col.blockstates : null,
     font,
     sky,
     fullbright: !!col.fullbright,
@@ -5208,9 +5234,180 @@ async function rpBuildPack(col) {
       sounds: sndN,
       fonts: fontN,
       sky: sky ? sky.layers.length : 0,
+      models: customModels,
+      blockstates: customBlockstates,
       size: matched ? size : 16
     }
   };
+}
+// 把资源包里的方块模型（含 parent 链、跨 namespace）压成 VM 模型与方块状态。
+// 繁茂树叶一类包只在 models/block 与 blockstates 里加旋转叶片元素，旧版只吃贴图，所以几何永远是 2D 方块。
+function rpModelTex(v) {
+  return String(v || '').replace(/^[a-z0-9_.-]+:/i, '').replace(/^block\//, '');
+}
+function rpModelParent(p) {
+  const s = String(p || '').trim();
+  if (!s || s === 'builtin/generated' || s === 'builtin/entity') return null;
+  // OptiFine/CIT parent chains often end in a fallback name that has no element definition;
+  // merge whatever parents exist, then let the child's own elements override.
+  return s.startsWith(':') ? 'minecraft' + s : s;
+}
+function rpResolveModel(key, raw) {
+  const seen = new Set();
+  const normKey = v => {
+    let k = String(v || '');
+    if (k.startsWith(':')) k = 'minecraft' + k;
+    return k;
+  };
+  const variants = k => {
+    k = normKey(k);
+    let out = [k];
+    const p = k.indexOf(':');
+    const ns = p >= 0 ? k.slice(0, p) : 'minecraft';
+    let rest = p >= 0 ? k.slice(p + 1) : k;
+    rest = rest.replace(/^block\//, '');
+    out.push(ns + ':' + rest, ns + ':block/' + rest, 'block/' + rest, rest);
+    return [...new Set(out)];
+  };
+  const findRaw = k => {
+    for (const q of variants(k)) if (raw[q]) return raw[q];
+    return null;
+  };
+  const merge = (k, own) => {
+    const sig = normKey(k);
+    if (seen.has(sig)) return {textures: {}, elements: []};
+    seen.add(sig);
+    let tex = {}, els = [];
+    const parent = rpModelParent(own && own.parent);
+    if (parent) {
+      const base = findRaw(parent);
+      if (base) {
+        const r = merge(parent, base);
+        tex = r.textures;
+        els = r.elements;
+      }
+    }
+    tex = Object.assign(tex, own && own.textures || {});
+    if (own && Array.isArray(own.elements)) els = own.elements;
+    return {textures: tex, elements: els};
+  };
+  const own = findRaw(key) || {};
+  const m = merge(key, own);
+  const tex = m.textures || {};
+  const resolve = v => {
+    let cur = String(v || ''), n = 0;
+    while (cur[0] === '#' && n++ < 8) {
+      cur = tex[cur.slice(1)];
+      if (cur === undefined || cur === null) return '';
+    }
+    return rpModelTex(cur);
+  };
+  const els = [];
+  for (const e of m.elements || []) {
+    const faces = {};
+    for (const fn in e.faces || {}) {
+      const fd = e.faces[fn];
+      const layer = ASSETS.tiles[resolve(fd.texture)];
+      if (layer === undefined) continue;
+      faces[fn] = {uv: fd.uv || [0, 0, 16, 16], tex: resolve(fd.texture), cull: fd.cullface || null, tint: fd.tintindex === undefined ? -1 : fd.tintindex, rot: +(fd.rotation || 0)};
+    }
+    if (!Object.keys(faces).length) continue;
+    const el = {from: e.from, to: e.to, faces, shade: e.shade !== false};
+    if (e.rotation) el.rot = e.rotation;
+    els.push(el);
+  }
+  return {name: key, ao: true, gen: false, light: 'side', display: {}, elements: els};
+}
+function rpStateProps(cond) {
+  const p = {};
+  for (const k in cond || {}) {
+    const vals = String(cond[k]).split('|');
+    p[k] = vals.length === 1 ? vals[0] : vals;
+  }
+  return p;
+}
+function rpStateCond(text) {
+  const o = {};
+  for (const part of String(text || '').split(',')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) o[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+  }
+  return rpStateProps(o);
+}
+function rpStateVariant(v) {
+  return {m: 0, x: +v.x || 0, y: +v.y || 0, uvlock: !!v.uvlock, w: 1};
+}
+function rpApplyModels(g, modelsByPack) {
+  if (typeof VM === 'undefined' || !VM.data || !VM.data.blocks) return [];
+  if (!VM._rpBaseModels) {
+    VM._rpBaseModels = VM.data.models.length;
+  }
+  // 每次应用都从原版模型表重新开始，避免切包/停用后仍保留旧模型
+  VM.data.models.length = VM._rpBaseModels;
+  VM.baked.clear();
+  if (!VM._rpBaseBlocks) VM._rpBaseBlocks = Object.assign({}, VM.data.blocks);
+  // 恢复原版方块状态表，再叠加本次启用的资源包；只认 VM 自己注册过的原版条目。
+  for (const k in VM.data.blocks) if (!VM._rpBaseBlocks[k]) delete VM.data.blocks[k];
+  for (const k in VM._rpBaseBlocks) VM.data.blocks[k] = VM._rpBaseBlocks[k];
+  const mergedModels = {}, mergedStates = {};
+  for (const m of modelsByPack) {
+    if (m && m.models) Object.assign(mergedModels, m.models);
+    if (m && m.blockstates) Object.assign(mergedStates, m.blockstates);
+  }
+  // Normalise both namespaced and short model keys, and keep one baked VM entry per source model.
+  const modelIds = new Map();
+  const modelFor = (name) => {
+    const rawName = String(name || '');
+    const key = rawName.startsWith(':') ? 'minecraft' + rawName : rawName;
+    if (modelIds.has(key)) return modelIds.get(key);
+    const mid = VM.data.models.length;
+    VM.data.models.push(rpResolveModel(key, mergedModels));
+    modelIds.set(key, mid);
+    return mid;
+  };
+  const touched = [];
+  for (const key in mergedStates) {
+    const name = key.replace(/^minecraft:/, '');
+    const block = BLOCKS && BID && BID[name] !== undefined ? BLOCKS[BID[name]] : null;
+    const bs = mergedStates[key];
+    let state = null;
+    if (bs.variants && typeof bs.variants === 'object' && !Array.isArray(bs.variants)) {
+      const variants = [];
+      for (const cond in bs.variants) {
+        const list = bs.variants[cond];
+        if (!Array.isArray(list)) continue;
+        const out = [];
+        for (const v of list) {
+          if (!v || !v.model) continue;
+          out.push(Object.assign(rpStateVariant(v), {m: modelFor(v.model)}));
+        }
+        if (out.length) variants.push([rpStateCond(cond), out]);
+      }
+      if (variants.length) state = {variants};
+    } else if (Array.isArray(bs.multipart)) {
+      const parts = [];
+      for (const p of bs.multipart) {
+        if (!p || !Array.isArray(p.apply)) continue;
+        const out = [];
+        for (const v of p.apply) {
+          if (!v || !v.model) continue;
+          out.push(Object.assign(rpStateVariant(v), {m: modelFor(v.model)}));
+        }
+        if (out.length) parts.push([p.when ? typeof p.when === 'string' ? rpStateCond(p.when) : rpStateProps(p.when) : null, out]);
+      }
+      if (parts.length) state = {multipart: parts};
+    }
+    if (state) {
+      VM.data.blocks[name] = state;
+      if (block) touched.push(block.id);
+    }
+  }
+  for (let i = 0; i < VM_HAS.length; i++) VM_HAS[i] = 0;
+  if (g && g.world) {
+    for (const ch of g.world.chunks.values()) ch.dirty = ALL_SECTIONS;
+    if (g.chunkWorker && g.chunkWorker.failed) g.flushMesh && g.flushMesh();
+  }
+  return touched;
 }
 // 资源包像素的 IndexedDB 仓库：高分辨率（64x/128x）的像素体积远超 localStorage 上限（约 5 MB）
 const RPStore = {
@@ -5264,6 +5461,8 @@ function rpPackToRow(p) {
     imgOv: p.imgOv || null,
     snd: p.snd || null,
     randE: p.randE || null,
+    models: p.models || null,
+    blockstates: p.blockstates || null,
     font: p.font || null,
     sky: p.sky || null,
     fullbright: !!p.fullbright
@@ -5288,6 +5487,8 @@ function rpRowToPack(r) {
     imgOv: r.imgOv || null,
     snd: r.snd || null,
     randE: r.randE || null,
+    models: r.models || null,
+    blockstates: r.blockstates || null,
     font: r.font || null,
     sky: r.sky || null,
     fullbright: !!r.fullbright
@@ -5438,6 +5639,8 @@ const ResourcePacks = {
             px,
             ent: new Map(),
             cem: p.cem || null,
+              models: p.models || null,
+              blockstates: p.blockstates || null,
             _fromLocal: true
           });
         } catch (e) {}
@@ -5610,6 +5813,7 @@ const ResourcePacks = {
       sndEvents = {},
       randE = {},
       fontFiles = {};
+    const customModels = [];
     let skyMerged = null;
     let fontJson = null,
       fullbright = false;
@@ -5629,6 +5833,7 @@ const ResourcePacks = {
         if (p.snd.events) for (const k in p.snd.events) sndEvents[k] = p.snd.events[k];
       }
       if (p.randE) for (const k in p.randE) randE[k] = p.randE[k];
+      if (p.models || p.blockstates) customModels.push(p);
       if (p.font) {
         if (p.font.json) fontJson = p.font.json;
         if (p.font.files) for (const k in p.font.files) fontFiles[k] = p.font.files[k];
@@ -5645,6 +5850,12 @@ const ResourcePacks = {
     // ---- 实体贴图覆盖：Renderer.etex() 先看 ETEX_OVERRIDE
     window.ETEX_OVERRIDE = etex;
     window.CEM_FILES = cem;
+    // ---- 方块模型 / 方块状态（繁茂树叶等模型的交叉叶片几何）----
+    try {
+      window.RP_MODEL_BLOCKS = rpApplyModels(g, customModels);
+    } catch (e) {
+      console.warn('[资源包] 方块模型应用失败', e);
+    }
     // ---- 动画时序表（.mcmeta / 包内动画）
     try {
       if (typeof rpApplyAnimTable === 'function') rpApplyAnimTable(r, anims);

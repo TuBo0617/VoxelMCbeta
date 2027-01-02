@@ -1555,6 +1555,10 @@ class LocalHost {
   onMsg(p, m) {
     const g = this.g;
     if (m instanceof Uint8Array || this.peers.get(p.id) !== p) return; // (a message still on its way from a guest that was let go)
+    if (m && m.t === 'moduse' && typeof Voxel !== 'undefined' && typeof Voxel._onNetUse === 'function') {
+      Voxel._onNetUse(p, m);
+      return;
+    }
     switch (m.t) {
       case 'state':
         {

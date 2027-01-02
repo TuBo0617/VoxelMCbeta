@@ -221,4 +221,17 @@ const emodel = read('src/js/emodel.js');
   assert.match(p2p, /pvp: this\.opt\.pvp !== false/);
   assert.match(p2p, /hostSpawn/);
 }
+// Version 2: resource-pack block models must be collected / applied, and Tinkers local-room use must be bridged.
+{
+  const sc = read('src/js/screens.js');
+  assert.match(sc, /function rpResolveModel\(/);
+  assert.match(sc, /function rpApplyModels\(/);
+  assert.match(sc, /window\.RP_MODEL_BLOCKS = rpApplyModels\(g, customModels\)/);
+  assert.match(sc, /models\\\/block\|blockstates/);
+  assert.match(read('src/js/modapi.js'), /O\._netBridge = function/);
+  assert.match(read('src/js/p2p.js'), /m\.t === 'moduse'/);
+  assert.match(read('src/js/perf.js'), /const VOXEL_VERSION = '26\.4\.1version2'/);
+  assert.match(read('src/js/telemetry.js'), /const GAME_BUILD = '26\.4\.1version2'/);
+  assert.match(read('index.html'), /Voxel · 26\.4\.1version2 正式版/);
+}
 console.log('resource-pack regressions: all checks passed');

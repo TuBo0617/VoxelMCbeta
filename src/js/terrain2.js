@@ -671,7 +671,10 @@ class ChunkWorker {
       this.failed = true;
       return;
     }
-    if (!this.start()) this.failed = true;
+    // Packed page: js/chunk_worker.js is not shipped beside index.html, so starting it only produces a 404
+    // and an async worker error. Fall back to the main thread immediately.
+    if (typeof window !== 'undefined' && window.__PACKED_NO_CHUNK_WORKER) this.failed = true;
+    else if (!this.start()) this.failed = true;
   }
   start() {
     let w;
@@ -1068,6 +1071,9 @@ Game.prototype.genStep = function (pcx, pcz, R, t0, budget) {
   if (cw) cw.check();
   const proto = w.proto || (w.proto = new Map()),
     pending = this.genPending;
+  // The packed release has no standalone js/chunk_worker.js; after its 404 error the worker falls back to the
+  // main thread, so keep generation / decoration / meshing on the main thread from the start (no error spam).
+  if (cw && cw.failed === undefined && typeof window !== 'undefined' && window.__PACKED_NO_CHUNK_WORKER) cw.fail('packed build');
   // decoration / finishing happen in the chunk worker, also when it is still loading its scripts as the world starts
   // streaming (what is sent to it waits in its queue): it used to have to be up already, and a world that started
   // before it - the title's, and on a phone often the first one opened - did all of it on the main thread for good

@@ -49,6 +49,9 @@ EXPECT_MISC = 7
 DROPPED = {"js/shareholders.js"}
 # 外壳里没有分段标记、需要额外内联的脚本（src/js/ 下）
 EXTRA_JS = ["rp_imgmap.js"]
+# 本项目的整页包把所有 js 内联进 payload.bin，不随包发布 js/chunk_worker.js。
+# 打上这个标记让 terrain2.js 直接从主线程做区块装饰 / 网格化，避免 404 与线程重启风暴。
+PACKED_WORKER_FLAG = "window.__PACKED_NO_CHUNK_WORKER = true;\n"
 DROP_MARKERS = EXPECT_MARKERS - len(DROPPED)
 DROP_JS = EXPECT_JS - sum(1 for d in DROPPED if d.startswith("js/"))
 
@@ -525,6 +528,12 @@ def main():
     new_page, misc_used, dropped = build(page)
     if misc_used != EXPECT_MISC:
         sys.exit("misc 段数异常：%d（应为 %d）" % (misc_used, EXPECT_MISC))
+
+    bpos = new_page.find("<body")
+    if bpos >= 0 and ">" in new_page[bpos:bpos + 200]:
+        at = new_page.index(">", bpos) + 1
+        new_page = new_page[:at] + "\n" + PACKED_WORKER_FLAG + new_page[at:]
+        log("已标记整页包无独立 chunk_worker.js，区块处理走主线程")
 
     # 新增的、外壳里没有对应分段标记的脚本：作为普通 <script> 追加在 </body> 前
     # （rp_imgmap.js：521 个界面 / 环境贴图键 -> 原版纹理路径，资源包系统用）

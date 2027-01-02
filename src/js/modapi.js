@@ -111,6 +111,52 @@
     m.name = p.name || id;
   };
 
+  // ---- multiplayer room bridge for built-in mods (Tinkers' Construct) ----
+  // Built-in mods patch Game.prototype.use / perform their own onUse handlers on BLOCKS. On a local-room guest
+  // those handlers refuse to mutate the guest's world (g.net check), while the host has the authoritative world.
+  // Forward the guest's right click to the host, run the very same handler there, and let normal block sync
+  // replicate the resulting block entities / container state back to the guest.
+  O._netBridge = function () {
+    // Some packed shells execute this script in a sandbox-like global where `inPage` is no longer visible
+    // to the exported method; test the actual page globals instead of relying on the closure alone.
+    if (typeof document === 'undefined' || typeof Game === 'undefined') return;
+    const send = (g, msg) => {
+      const link = g.p2pGuest;
+      if (link && typeof link.send === 'function') link.send(msg);
+    };
+    const G = Game.prototype;
+    const us = G.use;
+    G.use = function () {
+      if (!this.p2pGuest || this.net || !this.target || this.targetEntity || this.player.sneaking) {
+        return us.apply(this, arguments);
+      }
+      const t = this.target;
+      send(this, {t: 'moduse', x: t.pos[0], y: t.pos[1], z: t.pos[2], f: t.face});
+      return us.apply(this, arguments);
+    };
+    const applyHostUse = function (g, m) {
+      if (!g || !g.world || g.state !== 'play' || !m || !Number.isInteger(m.x) || !Number.isInteger(m.y) || !Number.isInteger(m.z)) return;
+      const x = m.x, y = m.y, z = m.z;
+      const id = g.world.getBlock(x, y, z), b = BLOCKS[id];
+      if (!b) return;
+      if (typeof b.onUse === 'function' && b.onUse(g, x, y, z, {
+        pos: [x, y, z], face: m.f | 0, id
+      })) {
+        g.player.swing && g.player.swing();
+        g.flushMesh && g.flushMesh();
+      }
+    };
+    O._applyNetUse = applyHostUse;
+    // hooked from p2p.js once a guest link exists
+    const onMsg = (link, m) => {
+      if (m && m.t === 'moduse') {
+        const g = S.game;
+        if (g && g.p2pHost && g.p2pHost.peerFor && g.p2pHost.peerFor(link) === link) applyHostUse(g, m);
+        else applyHostUse(g, m);
+      }
+    };
+    O._onNetUse = onMsg;
+  };
   // ---- data side ---------------------------------------------------------------------------------------------
   const FACE_NAMES = ['west', 'east', 'down', 'up', 'north', 'south']; // (the game's face order; BLOCK_DATA tex is in it)
   const BLOCK_DISPLAY = {
@@ -736,6 +782,7 @@
     return o;
   };
   O._hook = function () {
+    O._netBridge();
     if (!inPage || O._hooked) return;
     O._hooked = true;
     const G = Game.prototype;
@@ -1358,5 +1405,13 @@
 
   // 兼容：改名前排队的旧模组仍用旧命名空间，让它继续可用（新模组请写 Voxel.*）
   S.Voxel = O;
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    try { O._netBridge(); } catch (e) { fail('voxel', '联机桥接', e); }
+  } else {
+    // The packed shell exposes the API before `document` is visible to this closure; install it on the
+    // next task as well so the bridge is present once the page globals exist.
+    try { setTimeout(() => O._netBridge(), 0); } catch (e) {}
+  }
+  if (typeof setTimeout === 'function') { try { setTimeout(() => O._netBridge(), 500); } catch (e) {} }
 })();
 ;try{window.__SRCS=window.__SRCS||{};window.__SRCS["js/modapi.js"]=document.currentScript.textContent;}catch(e){}
